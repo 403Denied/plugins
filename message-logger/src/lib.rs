@@ -293,8 +293,14 @@ impl markup::Names for InGuild<'_> {
    }
 }
 
+struct IgnoredMeta {
+   author: Option<u64>,
+   bot:    bool,
+}
+
 struct State {
    seen:    HashMap<u64, Entry>,
+   ignored: HashMap<u64, IgnoredMeta>,
    account: Option<u64>,
 }
 
@@ -304,6 +310,29 @@ impl State {
          self.evict();
       }
       self.seen.entry(id).or_default()
+   }
+
+   /// Keeps only author and bot flags for ignored messages so deletes do not
+   /// drop `MESSAGE_DELETE` waiting for a store lookup that may miss.
+   fn record_ignored(&mut self, message: &Message) {
+      let Some(id) = message.id() else {
+         return;
+      };
+      if self.seen.contains_key(&id) {
+         return;
+      }
+      if !self.ignored.contains_key(&id) && self.ignored.len() >= LIMIT {
+         let mut ids = self.ignored.keys().copied().collect::<Vec<_>>();
+         ids.sort_unstable();
+         for old in ids.into_iter().take(LIMIT / 8) {
+            self.ignored.remove(&old);
+         }
+      }
+      let user = message.author();
+      self.ignored.insert(id, IgnoredMeta {
+         author: user.as_ref().and_then(|author| author.id()),
+         bot:    user.is_some_and(|author| author.bot()),
+      });
    }
 
    /// Drops the oldest eighth of the kept messages, those without history
@@ -325,6 +354,7 @@ impl State {
    fn new() -> State {
       State {
          seen:    HashMap::new(),
+         ignored: HashMap::new(),
          account: None,
       }
    }
@@ -477,8 +507,10 @@ fn remember(message: &Message) -> bool {
    let options = Options::load();
    STATE.with_borrow_mut(|state| {
       if own(&options, author, state.account) {
+         state.record_ignored(message);
          return false;
       }
+      state.ignored.remove(&id);
       let entry = state.slot(id);
       if let Some(existing) = entry.message.as_deref()
          && (existing == snapshot || edited_timestamp(existing) > edited_timestamp(&snapshot))
@@ -753,25 +785,32 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
    let marked = STATE.with_borrow_mut(|state| {
-      let (author, bot, channel, guild, copy) = match state.seen.get(&id) {
+      let (author, bot, channel, guild, has_author, copy) = match state.seen.get(&id) {
          Some(entry) => {
             (
                entry.author,
                entry.bot,
                channel.or(entry.channel),
                guild.or(entry.guild),
+               entry.author.is_some(),
                entry.message.is_some() && entry.author.is_some(),
             )
          },
-         None => (None, None, channel, guild, false),
+         None => {
+            match state.ignored.get(&id) {
+               Some(meta) => (meta.author, Some(meta.bot), channel, guild, true, false),
+               None => (None, None, channel, guild, false, false),
+            }
+         },
       };
-      // Without a saved copy the author is unknown until `fill_deleted` reads
+      // Without a known author it stays unknown until `fill_deleted` reads
       // the message from Phoenix's store, which settles the other filters.
-      let skipped = if copy {
+      let skipped = if has_author {
          own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
       } else {
          excluded(&options, None, channel, guild, None)
       };
+      state.ignored.remove(&id);
       if skipped {
          return None;
       }
@@ -1207,7 +1246,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.17",
+   version: "0.4.18",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1285,7 +1324,9 @@ impl Plugin for MessageLogger {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if !ignored(&Options::load(), &message) {
+            if ignored(&Options::load(), &message) {
+               STATE.with_borrow_mut(|state| state.record_ignored(&message));
+            } else {
                remember(&message);
             }
             Verdict::Keep
@@ -1305,6 +1346,7 @@ impl Plugin for MessageLogger {
             };
             let options = Options::load();
             if ignored(&options, &message) {
+               STATE.with_borrow_mut(|state| state.record_ignored(&message));
                return Verdict::Keep;
             }
             let author = message.author().and_then(|author| author.id());
@@ -1572,7 +1614,9 @@ impl Plugin for MessageLogger {
             let options = Options::load();
             let mut refreshed = false;
             for message in body.messages() {
-               if !ignored(&options, &message) {
+               if ignored(&options, &message) {
+                  STATE.with_borrow_mut(|state| state.record_ignored(&message));
+               } else {
                   refreshed |= remember(&message);
                }
             }
