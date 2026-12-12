@@ -13,6 +13,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 | [`relationship-notifier`](relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
 | [`reviewdb`](reviewdb) | Adds a ReviewDB tab to user profiles |
 | [`server-details`](server-details) | Right-click a server for Server Info, friends, blocked and ignored users. Extra details on hover are optional. |
+| [`show-all-message-buttons`](show-all-message-buttons) | Always shows every message button, as if Shift were held |
 
 ## Building
 

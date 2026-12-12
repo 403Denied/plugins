@@ -10,9 +10,13 @@ members  = [
   "reviewdb",
   "server-details",
   "shader-background",
+  "show-all-message-buttons",
 ]
-# A native library for Discord's own process, built for desktop targets on its own.
-exclude  = [ "shader-background/native" ]
+# Native libraries for Discord's own process, built for desktop targets on their own.
+exclude  = [
+  "shader-background/native",
+  "show-all-message-buttons/native",
+]
 resolver = "3"
 
 [workspace.package]

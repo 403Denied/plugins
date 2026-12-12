@@ -263,6 +263,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "show-all-message-buttons"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk 0.8.4",
+]
+
+[[package]]
 name = "sunbird-sdk"
 version = "0.8.4"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=de415958b80111ed5f5f2e121dac14a74a66328b#de415958b80111ed5f5f2e121dac14a74a66328b"
