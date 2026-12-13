@@ -338,6 +338,7 @@ pub fn buffer_size(resolution: u8, size: (u32, u32)) -> (u32, u32) {
 /// percent the pass is the theme itself, which shows the opaque `fallback`
 /// there, as at full size.
 #[must_use]
+#[cfg(not(windows))]
 pub const fn buffer_blank(resolution: u8, fallback: [f32; 4]) -> [f32; 4] {
    if resolution < 100 { fallback } else { [0.0; 4] }
 }
@@ -351,6 +352,8 @@ pub struct Bytecode {
    pub state:      Option<Vec<u8>>,
    /// The percent of the window's size the buffer measures.
    pub resolution: u8,
+   /// The generated final pass reads the physical target origin from mouse.
+   pub stretch:    bool,
    /// The picture the shader reads, when it reads one.
    pub image:      Option<Picture>,
 }
@@ -675,7 +678,16 @@ struct Checked {
 /// Parses and validates `source` with [`PRELUDE`] and checks its interface.
 /// Below 100 percent, the theme's main function draws into the buffer at
 /// that share of the window's size, and [`STRETCH_ENTRY`] is the main pass.
+#[cfg(any(not(windows), test))]
 fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo), ShaderError> {
+   check_mode(source, resolution, false)
+}
+
+fn check_mode(
+   source: &ShaderSource,
+   resolution: u8,
+   window_offset: bool,
+) -> Result<(Checked, ModuleInfo), ShaderError> {
    if source.code.len() > MAX_SOURCE_BYTES {
       return Err(ShaderError::plain(format!(
          "the shader is {} bytes, over the {MAX_SOURCE_BYTES} byte limit",
@@ -687,7 +699,7 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
       .iter()
       .any(|token| matches!(token, Token::Word(word) if BUFFER_NAMES.contains(word)));
    let resolution = resolution.clamp(1, 100);
-   let stretch = resolution < 100;
+   let stretch = resolution < 100 || window_offset;
    let mut full = format!("{}\n{}", source.code, prelude(&source.params));
    if buffer || stretch {
       full.push_str(BUFFER_PRELUDE);
@@ -697,14 +709,19 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
    }
    if stretch {
       // Window pixels to buffer pixels; at 100 percent `pos.xy` itself.
+      let position = if window_offset {
+         "(pos.xy - sunbird.mouse)"
+      } else {
+         "pos.xy"
+      };
       let _ = write!(
          full,
          "@fragment\nfn {STRETCH_ENTRY}(@builtin(position) pos: vec4f) -> @location(0) vec4f \
-          {{\n   return sunbird_buffer(pos.xy * {resolution}.0 / 100.0);\n}}\n"
+          {{\n   return sunbird_buffer({position} * {resolution}.0 / 100.0);\n}}\n"
       );
    }
    let place = Placer::new(source);
-   let module = naga::front::wgsl::parse_str(&full).map_err(|err| {
+   let mut module = naga::front::wgsl::parse_str(&full).map_err(|err| {
       let at = err.location(&full);
       // naga read on into the prelude, and the theme's code alone stops at
       // its own end: that code leaves a bracket open, not a name redefined.
@@ -722,6 +739,14 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
       }
       place.error(at, parse_message(&err))
    })?;
+   let (fragment, state) = check_interface(&module)?;
+   // A theme with its own state pass owns the buffer. Remove the generated
+   // entry before validation so the reflection matches the final module.
+   if stretch && state {
+      module
+         .entry_points
+         .retain(|entry| entry.name != STRETCH_ENTRY);
+   }
    let info = Validator::new(ValidationFlags::all(), Capabilities::default())
       .validate(&module)
       .map_err(|err| {
@@ -739,40 +764,32 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
          }
          place.error(err.location(&full), message)
       })?;
-   let (fragment, state) = check_interface(&module)?;
    if buffer && !state {
       return Err(ShaderError::plain(format!(
          "sunbird_buffer reads what `{STATE_ENTRY}` draws: add a @fragment fn {STATE_ENTRY} \
           returning @location(0) vec4f"
       )));
    }
-   let checked = match (stretch, state) {
-      (false, state) => {
-         Checked {
-            module,
-            fragment,
-            state: state.then(|| STATE_ENTRY.to_owned()),
-            resolution,
-         }
-      },
-      (true, false) => {
-         Checked {
-            module,
-            fragment: STRETCH_ENTRY.to_owned(),
-            state: Some(fragment),
-            resolution,
-         }
-      },
-      (true, true) => {
-         // The buffer is the theme's own: it picks what it draws small.
-         warn!(
-            "theme shader: @resolution only applies to shaders without a `{STATE_ENTRY}` pass, \
-             drawing at full size"
-         );
-         return check(source, 100);
-      },
+   if state && resolution < 100 {
+      warn!(
+         "theme shader: @resolution only applies to shaders without a `{STATE_ENTRY}` pass, \
+          drawing at full size"
+      );
+   }
+   let (fragment, state, resolution) = match (stretch, state) {
+      (_, true) => (fragment, Some(STATE_ENTRY.to_owned()), 100),
+      (true, false) => (STRETCH_ENTRY.to_owned(), Some(fragment), resolution),
+      (false, false) => (fragment, None, resolution),
    };
-   Ok((checked, info))
+   Ok((
+      Checked {
+         module,
+         fragment,
+         state,
+         resolution,
+      },
+      info,
+   ))
 }
 
 /// [`PRELUDE`], with `sunbird.param` when the theme gives `@param` tags.
@@ -799,6 +816,7 @@ pub struct Hlsl {
    pub state:        Option<(String, String)>,
    /// The percent of the window's size the buffer measures.
    pub resolution:   u8,
+   pub stretch:      bool,
 }
 
 /// Parses, validates and translates `source` to HLSL for shader model 5.0.
@@ -812,7 +830,8 @@ pub fn translate(source: &ShaderSource, resolution: u8) -> Result<Hlsl, ShaderEr
          resolution,
       },
       info,
-   ) = check(source, resolution)?;
+   ) = check_mode(source, resolution, true)?;
+   let stretch = fragment == STRETCH_ENTRY;
    let options = hlsl::Options {
       shader_model: hlsl::ShaderModel::V5_0,
       ..hlsl::Options::default()
@@ -856,6 +875,7 @@ pub fn translate(source: &ShaderSource, resolution: u8) -> Result<Hlsl, ShaderEr
       pixel_entry,
       state,
       resolution,
+      stretch,
    })
 }
 
@@ -1297,6 +1317,7 @@ pub fn compile(hlsl: &Hlsl) -> Result<Bytecode, String> {
          .map(|(pixel, entry)| d3d_compile(pixel, entry, "ps_5_0"))
          .transpose()?,
       resolution: hlsl.resolution,
+      stretch:    hlsl.stretch,
       image:      None,
    })
 }
@@ -2144,6 +2165,19 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       assert_eq!(trails.fragment, "main");
       assert_eq!(trails.state.as_deref(), Some(STATE_ENTRY));
       assert_eq!(trails.resolution, 100);
+      assert!(
+         !trails
+            .module
+            .entry_points
+            .iter()
+            .any(|ep| ep.name == STRETCH_ENTRY)
+      );
+      #[cfg(windows)]
+      for resolution in [50, 100] {
+         let hlsl = translate(&source(TRAILS), resolution).expect("translates state");
+         assert!(!hlsl.stretch);
+         assert_eq!(hlsl.resolution, 100);
+      }
       let (full, _) = check(&source(GLOW), 100).expect("valid shader");
       assert_eq!((full.fragment.as_str(), full.state), ("main", None));
    }

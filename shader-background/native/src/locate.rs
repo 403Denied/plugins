@@ -42,6 +42,8 @@ pub struct DirectxClear {
    pub target:  usize,
    /// Byte offset of its `ID3D11DeviceContext`.
    pub context: usize,
+   /// Byte offset of the compositor's translation of the update rectangle.
+   pub origin:  Option<usize>,
 }
 
 /// rax, rcx, rdx and r8 to r11, which a Win64 call may change.
@@ -59,7 +61,89 @@ fn locate_clear(ix: &Index<'_>) -> Found<DirectxClear> {
    if !matches!(ix.isa, Isa::X86_64 { win64: true }) {
       return Err("Direct3D backgrounds require x86-64 Windows".to_owned());
    }
-   directx_clear(&ix.func(scene_draw(ix)?.draw)?.steps())
+   let draw = ix.func(scene_draw(ix)?.draw)?;
+   let steps = draw.steps();
+   let mut found = directx_clear(&steps)?;
+   let code = ix
+      .image
+      .read(draw.start, draw.end - draw.start)
+      .ok_or("draw code is unmapped")?;
+   found.origin = find_origin(code, draw.start, &steps, found.damage);
+   Ok(found)
+}
+
+/// Recognize a packed origin used to translate a rectangle on the same
+/// renderer base as the located damage field. Unknown builds keep the old path.
+fn find_origin(code: &[u8], start: usize, steps: &[Step], damage: usize) -> Option<usize> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+   let mut decoder = Decoder::with_ip(64, code, u64::try_from(start).ok()?, DecoderOptions::NONE);
+   let mut insns = Vec::new();
+   while decoder.can_decode() {
+      let ins = decoder.decode();
+      if ins.is_invalid() {
+         break;
+      }
+      insns.push(ins);
+   }
+   let mut offsets = Vec::new();
+   for (index, sequence) in insns.windows(3).enumerate() {
+      let [load, shuffle, subtract] = sequence else {
+         continue;
+      };
+      if load.mnemonic() != Mnemonic::Movq
+         || load.op1_kind() != OpKind::Memory
+         || load.memory_index() != Register::None
+         || shuffle.mnemonic() != Mnemonic::Pshufd
+         || subtract.mnemonic() != Mnemonic::Psubd
+         || shuffle.op0_register() != load.op0_register()
+         || shuffle.op1_register() != load.op0_register()
+         || subtract.op1_register() != load.op0_register()
+         || shuffle.immediate8() != 0x44
+      {
+         continue;
+      }
+      let rect = insns[index.saturating_sub(8)..index]
+         .iter()
+         .any(|previous| {
+            previous.mnemonic() == Mnemonic::Movdqu
+               && previous.op1_kind() == OpKind::Memory
+               && previous.memory_base() == load.memory_base()
+               && previous.memory_index() == Register::None
+               && usize::try_from(previous.memory_displacement64()).ok() == damage.checked_add(4)
+               && previous.op0_register() == subtract.op0_register()
+         });
+      if !rect {
+         continue;
+      }
+      let full = load.memory_base().full_register();
+      let Some(base) = full
+         .is_gpr64()
+         .then(|| u8::try_from(full.number()).ok())
+         .flatten()
+      else {
+         continue;
+      };
+      let matched_base = steps.iter().any(|step| {
+         matches!(step.op,
+         Op::CmpMem { base: b, offset, size: 4, value: 0 }
+            if b == base && usize::try_from(offset).ok() == Some(damage))
+      });
+      if matched_base && let Ok(offset) = usize::try_from(load.memory_displacement64()) {
+         offsets.push(offset);
+      }
+   }
+   offsets.sort_unstable();
+   offsets.dedup();
+   match offsets.as_slice() {
+      [offset] => Some(*offset),
+      _ => None,
+   }
 }
 
 /// How `DirectXRenderer::draw` clears.
@@ -194,6 +278,7 @@ fn directx_clear(steps: &[Step]) -> Found<DirectxClear> {
       damage,
       target: offset(target)?,
       context: offset(context)?,
+      origin: None,
    })
 }
 
@@ -503,6 +588,7 @@ mod tests {
       damage:  0x960,
       target:  0xA28,
       context: 0x9F0,
+      origin:  None,
    };
 
    #[test]
@@ -580,7 +666,7 @@ mod tests {
 /// [`locate_clear`] for the running Discord, saved by Sunbird per build,
 /// so only the first start on a build locates over the index it lends.
 pub fn found() -> Found<DirectxClear> {
-   crate::cached("directx_clear", || {
+   crate::cached("directx_clear_origin", || {
       use phoenix_hook::image::Image;
 
       // SAFETY: Discord's executable stays mapped for the life of the process.
@@ -614,5 +700,6 @@ mod check {
       let index = Index::new(file.image(), Isa::HOST);
       let found = locate_clear(&index).expect("directx_clear");
       eprintln!("{found:x?}");
+      assert!(found.origin.is_some(), "no composition origin");
    }
 }

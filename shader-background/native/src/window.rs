@@ -27,9 +27,19 @@ struct Point {
    y: i32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Rect {
+   left:   i32,
+   top:    i32,
+   right:  i32,
+   bottom: i32,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
    fn IsWindow(hwnd: isize) -> i32;
+   fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
    fn GetClassNameW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
    fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
    fn GetForegroundWindow() -> isize;
@@ -165,6 +175,19 @@ fn window_of(renderer: usize) -> Option<isize> {
       [hwnd] => Some(*hwnd),
       _ => None,
    }
+}
+
+/// Physical client dimensions, without the compositor's padding.
+pub fn client_size(renderer: usize) -> Option<(u32, u32)> {
+   let hwnd = window_of(renderer)?;
+   let mut rect = Rect::default();
+   // SAFETY: hwnd was validated by window_of and rect is writable.
+   if unsafe { GetClientRect(hwnd, &raw mut rect) } == 0 {
+      return None;
+   }
+   let width = u32::try_from(rect.right.checked_sub(rect.left)?).ok()?;
+   let height = u32::try_from(rect.bottom.checked_sub(rect.top)?).ok()?;
+   (width > 0 && height > 0).then_some((width, height))
 }
 
 /// Whether `hwnd` is a popup such as a menu or a tooltip, or a window of the

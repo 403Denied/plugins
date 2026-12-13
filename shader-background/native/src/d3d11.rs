@@ -46,7 +46,6 @@ use crate::{
    shader::{
       Bytecode,
       Uniforms,
-      buffer_blank,
       buffer_size,
    },
    window,
@@ -245,6 +244,7 @@ struct Armed {
    view:     usize,
    /// The d3d11 context it clears through.
    context:  usize,
+   origin:   Option<usize>,
 }
 
 thread_local! {
@@ -495,6 +495,7 @@ pub fn arm(renderer: usize, clear: &DirectxClear) -> bool {
       renderer,
       view,
       context,
+      origin: clear.origin,
    }));
    // SAFETY: the tag is an aligned `u32` of the renderer this thread has
    // exclusive use of during its draw, read just above, at the offset the
@@ -584,7 +585,10 @@ unsafe extern "system" fn clear_detour<const N: usize>(
 /// clears with, on its render thread.
 unsafe fn clear_armed(orig: ClearFn, cleared: &Cell<bool>, context: Obj, view: Obj) {
    let armed = FRAME.get().filter(|armed| armed.view == view.addr());
-   let Some(Armed { renderer, .. }) = armed else {
+   let Some(Armed {
+      renderer, origin, ..
+   }) = armed
+   else {
       return;
    };
    FRAME.set(None);
@@ -602,9 +606,12 @@ unsafe fn clear_armed(orig: ClearFn, cleared: &Cell<bool>, context: Obj, view: O
       return;
    };
    let drawn = std::panic::catch_unwind(AssertUnwindSafe(|| {
+      let client = origin
+         .filter(|_| bytecode.stretch)
+         .and_then(|field| Placement::read(renderer, field));
       // SAFETY: `context` and `view` are the live objects GPUI is clearing
       // with, on its render thread.
-      unsafe { draw(context, view, renderer, &job, bytecode) }
+      unsafe { draw(context, view, renderer, client, &job, bytecode) }
    }));
    match drawn {
       Ok(Ok(())) => crate::present_again(false),
@@ -675,9 +682,8 @@ impl Pipeline {
 
 static PIPELINE: Mutex<Option<Pipeline>> = Mutex::new(None);
 
-/// What a `state` pass draws into: two half-float textures, one read while
-/// the other is drawn, kept per window until the device, the theme or the
-/// window's size changes. Its objects are kept like [`Pipeline`]'s.
+/// One half-float target per window. Only a theme's own `state` pass
+/// needs a second texture to read while drawing the next frame.
 struct Buffer {
    /// The renderer of the window it belongs to.
    renderer:   usize,
@@ -725,6 +731,7 @@ unsafe fn make_buffer(
    renderer: usize,
    generation: u64,
    size: (u32, u32),
+   history: bool,
 ) -> Result<Buffer, String> {
    type CreateTextureFn =
       unsafe extern "system" fn(Obj, *const Texture2dDesc, *const c_void, *mut Obj) -> i32;
@@ -758,7 +765,7 @@ unsafe fn make_buffer(
          next: 0,
          frame: 0,
       };
-      for i in 0..2 {
+      for i in 0..=usize::from(history) {
          let mut out = std::ptr::null_mut();
          let hr = method::<CreateTextureFn>(device, dev::CREATE_TEXTURE2D)(
             device,
@@ -1229,7 +1236,7 @@ unsafe fn set_constants(c: Obj, buffer: Obj) {
 struct Pass {
    /// What `state` draws into.
    target:   Obj,
-   /// What it reads: the frame before.
+   /// The previous frame, null for generated stretch passes.
    previous: Obj,
    /// What the main pass reads: the texture `target` draws.
    current:  Obj,
@@ -1248,6 +1255,7 @@ unsafe fn next_buffer(
    renderer: usize,
    generation: u64,
    size: (u32, u32),
+   history: bool,
 ) -> Result<Pass, String> {
    let mut held = BUFFERS.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some(at) = held.iter().position(|b| b.renderer == renderer) {
@@ -1263,7 +1271,7 @@ unsafe fn next_buffer(
          held.remove(0).release();
       }
       // SAFETY: forwarded from the caller.
-      held.push(unsafe { make_buffer(c, device, renderer, generation, size) }?);
+      held.push(unsafe { make_buffer(c, device, renderer, generation, size, history) }?);
    }
    let buffer = held.last_mut().ok_or("no buffer")?;
    let next = buffer.next;
@@ -1273,7 +1281,9 @@ unsafe fn next_buffer(
       current:  buffer.views[next] as Obj,
       frame:    buffer.frame,
    };
-   buffer.next = 1 - next;
+   if history {
+      buffer.next = 1 - next;
+   }
    buffer.frame = buffer.frame.saturating_add(1);
    drop(held);
    // Only this render thread replaces the buffer, so its views outlive the
@@ -1391,6 +1401,35 @@ fn lost_again(generation: u64) -> bool {
    again
 }
 
+#[derive(Clone, Copy)]
+struct Placement {
+   translation: (i32, i32),
+   size:        (u32, u32),
+}
+
+impl Placement {
+   fn read(renderer: usize, field: usize) -> Option<Self> {
+      let mut bytes = [0u8; 8];
+      if !crate::copy_memory(renderer.checked_add(field)?, &mut bytes) {
+         return None;
+      }
+      let x = i32::from_le_bytes(bytes[..4].try_into().ok()?);
+      let y = i32::from_le_bytes(bytes[4..].try_into().ok()?);
+      Some(Self {
+         translation: (x, y),
+         size:        window::client_size(renderer)?,
+      })
+   }
+
+   /// GPUI translates texture coordinates back to window coordinates.
+   fn origin(self, target: (u32, u32)) -> Option<(u32, u32)> {
+      let x = u32::try_from(self.translation.0.checked_neg()?).ok()?;
+      let y = u32::try_from(self.translation.1.checked_neg()?).ok()?;
+      (x.checked_add(self.size.0)? <= target.0 && y.checked_add(self.size.1)? <= target.1)
+         .then_some((x, y))
+   }
+}
+
 /// Draws the background into `view`.
 ///
 /// # Safety
@@ -1405,11 +1444,15 @@ unsafe fn draw(
    c: Obj,
    view: Obj,
    renderer: usize,
+   client: Option<Placement>,
    job: &Job,
    bytecode: &Bytecode,
 ) -> Result<(), Stop> {
    // SAFETY: `view` is live.
-   let (width, height) = unsafe { view_size(view) }.ok_or("the cleared target has no 2D size")?;
+   let target = unsafe { view_size(view) }.ok_or("the cleared target has no 2D size")?;
+   let (origin, (width, height)) = client
+      .and_then(|p| Some((p.origin(target)?, p.size)))
+      .unwrap_or(((0, 0), target));
    // SAFETY: forwarded from the caller.
    let Objects {
       device,
@@ -1421,20 +1464,37 @@ unsafe fn draw(
       picture,
    } = unsafe { objects(c, job.generation, bytecode) }?;
    let small = buffer_size(bytecode.resolution, (width, height));
-   let buffer = if state.is_null() {
-      drop_buffer();
+   // For a generated stretch, state is the theme's own fragment shader.
+   // Keep any cached targets across frames with alternating origins.
+   let direct = bytecode.stretch && bytecode.resolution == 100 && origin == (0, 0);
+   let buffer = if direct {
       None
    } else {
       // SAFETY: `c` is live, of the pipeline's live device.
-      Some(unsafe { next_buffer(c, device, renderer, job.generation, small) }?)
+      Some(unsafe {
+         next_buffer(
+            c,
+            device,
+            renderer,
+            job.generation,
+            small,
+            !bytecode.stretch,
+         )
+      }?)
    };
    let mut uniforms =
       window::uniforms(renderer, width, height, job.time).shrunk(bytecode.resolution, small);
-   if let Some(pass) = &buffer {
+   // An ordinary full-size shader must see the same frame value whether
+   // the compositor shifted this draw or left it at the origin.
+   if let Some(pass) = &buffer
+      && (!bytecode.stretch || bytecode.resolution < 100)
+   {
       uniforms.frame = pass.frame as f32;
    }
-   let set_viewport = |(width, height): (u32, u32)| {
+   let set_viewport = |(x, y): (u32, u32), (width, height): (u32, u32)| {
       let viewport = Viewport {
+         x: x as f32,
+         y: y as f32,
          width: width as f32,
          height: height as f32,
          max_depth: 1.0,
@@ -1452,18 +1512,20 @@ unsafe fn draw(
    // SAFETY: `c` is live, the pipeline's objects belong to its device, and
    // every pointer passed outlives the call. State is put back afterwards.
    unsafe {
-      method::<unsafe extern "system" fn(Obj, Obj, u32, *const c_void, *const c_void, u32, u32)>(
-         c,
-         ctx::UPDATE_SUBRESOURCE,
-      )(
-         c,
-         constants,
-         0,
-         std::ptr::null(),
-         (&raw const uniforms).cast(),
-         0,
-         0,
-      );
+      let upload = |uniforms: &Uniforms| {
+         type Update =
+            unsafe extern "system" fn(Obj, Obj, u32, *const c_void, *const c_void, u32, u32);
+         method::<Update>(c, ctx::UPDATE_SUBRESOURCE)(
+            c,
+            constants,
+            0,
+            std::ptr::null(),
+            std::ptr::from_ref(uniforms).cast(),
+            0,
+            0,
+         );
+      };
+      upload(&uniforms);
       let saved = Saved::take(c);
       let set_blend = |state: Obj| {
          method::<unsafe extern "system" fn(Obj, Obj, *const [f32; 4], u32)>(
@@ -1486,23 +1548,33 @@ unsafe fn draw(
       set_resource(c, IMAGE_SLOT, picture);
       if let Some(pass) = &buffer {
          // Nothing is armed, so the hook passes this clear on.
-         let blank = buffer_blank(bytecode.resolution, job.fallback);
+         let blank = if bytecode.stretch {
+            job.fallback
+         } else {
+            [0.0; 4]
+         };
          method::<ClearFn>(c, ctx::CLEAR_RENDER_TARGET_VIEW)(c, pass.target, &raw const blank);
-         // `state` draws into one texture, unblended, reading the other.
+         // Only a stateful theme reads a previous frame.
          set_targets(c, pass.target, std::ptr::null_mut());
-         set_viewport(small);
+         set_viewport((0, 0), small);
          set_blend(std::ptr::null_mut());
          set_shader(c, ctx::PS_SET_SHADER, state);
          set_resource(c, BUFFER_SLOT, pass.previous);
          method::<unsafe extern "system" fn(Obj, u32, u32)>(c, ctx::DRAW)(c, 3, 0);
       }
       set_targets(c, view, std::ptr::null_mut());
-      set_viewport((width, height));
+      set_viewport(origin, (width, height));
       if let Some(pass) = &buffer {
          set_resource(c, BUFFER_SLOT, pass.current);
       }
+      if bytecode.stretch && !direct {
+         // The generated stretch pass uses mouse as a private origin. The
+         // theme's own buffer pass above already saw the real mouse.
+         uniforms.mouse = [origin.0 as f32, origin.1 as f32];
+         upload(&uniforms);
+      }
       set_blend(blend);
-      set_shader(c, ctx::PS_SET_SHADER, pixel);
+      set_shader(c, ctx::PS_SET_SHADER, if direct { state } else { pixel });
       method::<unsafe extern "system" fn(Obj, u32, u32)>(c, ctx::DRAW)(c, 3, 0);
       saved.restore(c);
    }
@@ -1582,9 +1654,9 @@ mod tests {
          resolution,
          image.map(|picture| (picture, Vec::new())),
          1,
+         None,
          frames,
-         x,
-         y,
+         (x, y),
       )
    }
 
@@ -1595,10 +1667,30 @@ mod tests {
       resolution: u8,
       image: Option<(Picture, Vec<Placed>)>,
       windows: usize,
+      client: Option<Placement>,
       frames: u32,
-      x: u32,
-      y: u32,
+      point: (u32, u32),
    ) -> [u8; 4] {
+      render_frames(
+         wgsl,
+         resolution,
+         image,
+         windows,
+         (0..frames).map(|_| (client, point)),
+      )
+      .last()
+      .expect("at least one frame")
+      .0
+   }
+
+   /// Sample each frame on one device, along with the number of buffer passes.
+   fn render_frames(
+      wgsl: &str,
+      resolution: u8,
+      image: Option<(Picture, Vec<Placed>)>,
+      windows: usize,
+      frames: impl Iterator<Item = (Option<Placement>, (u32, u32))>,
+   ) -> Vec<([u8; 4], u32)> {
       const DRIVER_WARP: u32 = 5;
       const SDK_VERSION: u32 = 7;
       const FORMAT_B8G8R8A8: u32 = 87;
@@ -1669,30 +1761,99 @@ mod tests {
          assert!(create_texture(device, &raw const desc, std::ptr::null(), &raw mut staging) >= 0);
 
          let clear = method::<ClearFn>(context, ctx::CLEAR_RENDER_TARGET_VIEW);
-         for _ in 0..frames {
+         let mut samples = Vec::new();
+         for (client, (x, y)) in frames {
+            assert!(x < desc.width && y < desc.height);
             for renderer in 1..=windows {
                clear(context, view, &raw const job.fallback);
-               draw(context, view, renderer, &job, bytecode).expect("draw");
+               draw(context, view, renderer, client, &job, bytecode).expect("draw");
             }
+            method::<CopyFn>(context, COPY_RESOURCE)(context, staging, texture);
+            let mut mapped = Mapped {
+               data:        std::ptr::null_mut(),
+               row_pitch:   0,
+               depth_pitch: 0,
+            };
+            let map = method::<MapFn>(context, ctx::MAP);
+            assert!(map(context, staging, 0, MAP_READ, 0, &raw mut mapped) >= 0);
+            let at = mapped.data.add((y * mapped.row_pitch + x * 4) as usize);
+            let pixel = [*at, *at.add(1), *at.add(2), *at.add(3)];
+            method::<UnmapFn>(context, ctx::UNMAP)(context, staging, 0);
+            let passes = BUFFERS.lock().unwrap().last().map_or(0, |b| {
+               assert_ne!(b.textures[0], 0);
+               assert_eq!(b.textures[1] == 0, bytecode.stretch);
+               b.frame
+            });
+            samples.push((pixel, passes));
          }
-
-         method::<CopyFn>(context, COPY_RESOURCE)(context, staging, texture);
-         let mut mapped = Mapped {
-            data:        std::ptr::null_mut(),
-            row_pitch:   0,
-            depth_pitch: 0,
-         };
-         let map = method::<MapFn>(context, ctx::MAP);
-         assert!(map(context, staging, 0, MAP_READ, 0, &raw mut mapped) >= 0);
-         let at = mapped.data.add((y * mapped.row_pitch + x * 4) as usize);
-         let pixel = [*at, *at.add(1), *at.add(2), *at.add(3)];
-         method::<UnmapFn>(context, ctx::UNMAP)(context, staging, 0);
          drop_pipeline();
          for obj in [staging, view, texture, context, device] {
             release(obj);
          }
-         pixel
+         samples
       }
+   }
+
+   fn placement(x: i32, y: i32) -> Placement {
+      Placement {
+         translation: (x, y),
+         size:        (32, 16),
+      }
+   }
+
+   #[test]
+   fn alternating_origins_keep_the_same_pixel_and_only_buffer_shifted_frames() {
+      let shader = "@fragment fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f { \
+                    return vec4f(pos.xy / sunbird.resolution, sunbird.frame, 1.0); }";
+      let direct = (Some(placement(0, 0)), (2, 4));
+      let shifted = (Some(placement(-8, -16)), (10, 20));
+      let frames = [direct, shifted, direct, shifted, direct];
+      let samples = render_frames(shader, 100, None, 1, frames.into_iter());
+      for ((pixel, passes), expected) in samples.into_iter().zip([0, 1, 1, 2, 2]) {
+         assert_eq!(pixel, [0, 72, 20, 255]);
+         assert_eq!(passes, expected);
+      }
+   }
+
+   #[test]
+   fn discarded_pixels_keep_the_opaque_clear() {
+      let shader = "@fragment fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f { if \
+                    (pos.x < 16.0) { discard; } return vec4f(1.0); }";
+      for placement in [None, Some(placement(0, 0)), Some(placement(-8, -8))] {
+         let pixel = render_in(shader, 100, None, 1, placement, 1, (10, 12));
+         assert_eq!(pixel, [0, 0, 0, 255]);
+      }
+   }
+
+   #[test]
+   fn unshifted_padded_surface_uses_client_dimensions() {
+      let shader = "@fragment fn main() -> @location(0) vec4f { return vec4f(sunbird.resolution / \
+                    vec2f(64.0, 32.0), 0.0, 1.0); }";
+      let client = Some(placement(0, 0));
+      let pixel = render_in(shader, 100, None, 1, client, 1, (10, 12));
+      assert_eq!(pixel, [0, 128, 128, 255]);
+   }
+
+   #[test]
+   fn compositor_translation_is_negated_and_checked() {
+      let client = Placement {
+         translation: (-1, -637),
+         size:        (1198, 634),
+      };
+      assert_eq!(client.origin((1216, 1280)), Some((1, 637)));
+      assert_eq!(client.origin((1216, 640)), None);
+      assert_eq!(placement(1, 0).origin((64, 32)), None);
+      assert_eq!(placement(i32::MIN, 0).origin((64, 32)), None);
+   }
+
+   #[test]
+   fn shifted_composition_surface_draws_window_relative_coordinates() {
+      let shader = "@fragment fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f { \
+                    return vec4f(pos.x / sunbird.resolution.x, pos.y / sunbird.resolution.y, 0.0, \
+                    1.0); }";
+      let pixel = render_in(shader, 100, None, 1, Some(placement(-8, -16)), 1, (10, 20));
+      assert!(pixel[1].abs_diff(72) <= 1, "{pixel:?}");
+      assert!(pixel[2].abs_diff(20) <= 1, "{pixel:?}");
    }
 
    #[test]
@@ -1753,9 +1914,9 @@ mod tests {
          100,
          None,
          2,
+         None,
          3,
-         10,
-         20,
+         (10, 20),
       );
       assert_eq!(pixel, [0, 102, 191, 255]);
    }
@@ -1866,7 +2027,7 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
    return vec4f(right.r, grass.g, right.b, sunbird_image_grass_size().x);
 }
 ";
-      let pixel = render_in(shader, 100, Some((picture, placed)), 1, 1, 10, 10);
+      let pixel = render_in(shader, 100, Some((picture, placed)), 1, None, 1, (10, 10));
       // BGRA: blue from the right edge of the first, green from the second,
       // no red from either.
       assert_eq!(pixel, [255, 255, 0, 255]);
