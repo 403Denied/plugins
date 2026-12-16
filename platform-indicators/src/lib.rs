@@ -366,34 +366,39 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
    let Some(id) = id else {
       return;
    };
-   let mut platforms = HashMap::new();
-   if let Some(client_status) = raw.get("client_status") {
-      for (device, status) in client_status.entries() {
-         let Some(platform) = Platform::from_str(&device) else {
-            continue;
-         };
-         let Some(status_text) = status.text() else {
-            continue;
-         };
-         let Some(status) = Status::from_str(&status_text) else {
-            continue;
-         };
-         platforms.insert(platform, status);
-      }
-   } else if let Some(known) = STATE.with_borrow(|state| {
-      state
-         .presences
-         .get(&id)
-         .map(|known| known.platforms.clone())
-   }) {
-      // A member list op carries `status` alone, which says nothing about devices:
-      // keep what the last presence with `client_status` measured.
-      platforms = known;
-   }
    let status = raw
       .get("status")
       .and_then(|status| status.text())
       .and_then(|status| Status::from_str(&status));
+   let Some(client_status) = raw.get("client_status") else {
+      // A member list op carries `status` alone, which says nothing about devices:
+      // keep what the last presence with `client_status` measured. The icons take
+      // their colors from the devices, so only going offline changes them.
+      match status {
+         Some(status) => {
+            STATE.with_borrow_mut(|state| {
+               if let Some(known) = state.presences.get_mut(&id) {
+                  known.status = Some(status);
+               }
+            });
+         },
+         None => set_presence(id, None),
+      }
+      return;
+   };
+   let mut platforms = HashMap::new();
+   for (device, status) in client_status.entries() {
+      let Some(platform) = Platform::from_str(&device) else {
+         continue;
+      };
+      let Some(status_text) = status.text() else {
+         continue;
+      };
+      let Some(status) = Status::from_str(&status_text) else {
+         continue;
+      };
+      platforms.insert(platform, status);
+   }
    set_presence(
       id,
       status.map(|status| {
@@ -519,7 +524,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.3",
+   version: "1.0.4",
    author: "yuax",
    tags: Hook,
    settings: Options,
