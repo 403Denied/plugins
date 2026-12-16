@@ -380,6 +380,15 @@ fn read_presence(raw: &Json, user_id: Option<u64>) {
          };
          platforms.insert(platform, status);
       }
+   } else if let Some(known) = STATE.with_borrow(|state| {
+      state
+         .presences
+         .get(&id)
+         .map(|known| known.platforms.clone())
+   }) {
+      // A member list op carries `status` alone, which says nothing about devices:
+      // keep what the last presence with `client_status` measured.
+      platforms = known;
    }
    let status = raw
       .get("status")
@@ -510,7 +519,7 @@ struct PlatformIndicators;
 #[sunbird_sdk::plugin(
    grants: [gateway, discord_write, http],
    description: "Shows which devices people are online from: desktop, mobile, web or console",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "yuax",
    tags: Hook,
    settings: Options,
