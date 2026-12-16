@@ -34,11 +34,14 @@ use sunbird::plugin::{
       Choice,
       Component,
       Decorator,
+      Dialog,
+      DialogSize,
       MessageAction,
       Mounted,
       Node,
       Piece,
       Rendered,
+      Scroll,
       Space,
       Stack,
       Text,
@@ -47,17 +50,23 @@ use sunbird::plugin::{
       add_profile_section,
       copy,
       current_place,
-      open_page,
+      open_dialog,
       toast,
    },
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
-enum Hook {
-   Page,
-   Copy,
-   Section,
-}
+const PAGE_TAG: u32 = 0;
+const COPY: u32 = 1;
+const SECTION_TAG: u32 = 2;
+const CLOSE: u32 = 3;
+/// Role list rows are tagged `ROLE + View::of_pick` number.
+const ROLE: u32 = 16;
+/// Info buttons are tagged `INFO + ` their row's index.
+const INFO: u32 = 1 << 16;
+// Discord's own permission editor marks, as Vencord's viewer draws them.
+// Desktop tints an SVG with its fill, and phones show it as an image.
+const ALLOWED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#23a55a" d="M8.99991 16.17L4.82991 12L3.40991 13.41L8.99991 19L20.9999 7.00003L19.5899 5.59003L8.99991 16.17Z"/></svg>"##;
+const DENIED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="#f23f43" d="M18.4 4L12 10.4L5.6 4L4 5.6L10.4 12L4 18.4L5.6 20L12 13.6L18.4 20L20 18.4L13.6 12L20 5.6L18.4 4Z"/></svg>"##;
 
 const EVERYONE: &str = "@everyone";
 const ADMINISTRATOR: u32 = 3;
@@ -152,6 +161,7 @@ struct Granted {
 #[derive(Default)]
 struct Permissions {
    roles:     Vec<Role>,
+   everyone:  u64,
    all:       Option<String>,
    server:    Granted,
    channel:   Option<Granted>,
@@ -366,6 +376,7 @@ fn compute(
    if let Some(all) = all {
       return Permissions {
          roles,
+         everyone: everyone.map_or(0, |role| role.permissions),
          all: Some(all),
          server,
          channel: None,
@@ -472,6 +483,7 @@ fn compute(
    }
    Permissions {
       roles,
+      everyone: everyone.map_or(0, |role| role.permissions),
       all,
       server,
       channel,
@@ -486,107 +498,252 @@ fn timeout(granted: &mut Granted) {
       .retain(|bit, _| granted.value & (1 << bit) != 0);
 }
 
-struct Section {
-   title: String,
-   text:  String,
+/// What the page lists: everything the member ends up with, or what one of
+/// their roles grants by itself (`roles[n]`, and `@everyone` past the end).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+   All,
+   Role(usize),
 }
 
-fn grouped(prefix: &str, granted: &Granted) -> Vec<Section> {
-   let mut sections = Vec::new();
-   for (group, perms) in GROUPS {
-      let lines: Vec<String> = perms
-         .iter()
-         .filter(|(bit, _)| granted.value & (1 << bit) != 0)
-         .map(|(bit, name)| {
-            match granted.source.get(bit) {
-               Some(source) if source != EVERYONE => format!("✅ {name} ({source})"),
-               _ => format!("✅ {name}"),
-            }
-         })
-         .collect();
-      if !lines.is_empty() {
-         sections.push(Section {
-            title: format!("{prefix} · {group} ({})", lines.len()),
-            text:  lines.join("\n"),
-         });
+impl View {
+   const fn of_pick(pick: usize) -> Self {
+      match pick {
+         0 => Self::All,
+         pick => Self::Role(pick - 1),
       }
    }
-   if sections.is_empty() {
-      sections.push(Section {
-         title: prefix.to_owned(),
-         text:  "No permissions".to_owned(),
-      });
-   }
-   sections
 }
 
-fn build_sections(
-   channel_name: &str,
-   name: &str,
-   permissions: &Permissions,
-) -> (String, Vec<Section>) {
-   let title = format!("Permissions · {name}");
-   let channel_name = format!("#{channel_name}");
-   let here = format!("In {channel_name}");
-   let mut sections = Vec::new();
-   sections.push(Section {
-      title: format!("Roles ({})", permissions.roles.len() + 1),
-      text:  std::iter::once(EVERYONE)
-         .chain(permissions.roles.iter().map(|role| role.name.as_str()))
-         .collect::<Vec<_>>()
-         .join(" · "),
-   });
-   if let Some(all) = &permissions.all {
-      sections.push(Section {
-         title: "Permissions".to_owned(),
-         text:  format!("{all}, has every permission"),
-      });
-   } else {
-      sections.extend(grouped("Server", &permissions.server));
-      if let Some(channel) = &permissions.channel {
-         sections.extend(grouped(&here, channel));
-         let denied: Vec<String> = channel
-            .denied
+/// One permission on the page.
+struct Line {
+   name:   &'static str,
+   on:     bool,
+   detail: String,
+}
+
+fn role_name(permissions: &Permissions, index: usize) -> &str {
+   permissions
+      .roles
+      .get(index)
+      .map_or(EVERYONE, |role| role.name.as_str())
+}
+
+fn lines(permissions: &Permissions, view: View) -> Vec<(&'static str, Vec<Line>)> {
+   GROUPS
+      .iter()
+      .map(|(group, perms)| {
+         let lines = perms
             .iter()
-            .filter_map(|(bit, why)| name_of(*bit).map(|name| format!("❌ {name} ({why})")))
+            .map(|&(bit, name)| {
+               let has = |value: u64| value & (1 << bit) != 0;
+               let (on, detail) = match (view, &permissions.all, &permissions.channel) {
+                  (View::Role(index), ..) => {
+                     let value = permissions
+                        .roles
+                        .get(index)
+                        .map_or(permissions.everyone, |role| role.permissions);
+                     (has(value), String::new())
+                  },
+                  (View::All, Some(all), _) => (true, all.clone()),
+                  (View::All, None, Some(channel)) if !has(channel.value) => {
+                     let why = channel.denied.get(&bit);
+                     (
+                        false,
+                        why.map(|why| format!("denied by {why}"))
+                           .unwrap_or_default(),
+                     )
+                  },
+                  (View::All, None, granted) => {
+                     let granted = granted.as_ref().unwrap_or(&permissions.server);
+                     let source = granted.source.get(&bit);
+                     (
+                        has(granted.value),
+                        source
+                           .map(|source| format!("from {source}"))
+                           .unwrap_or_default(),
+                     )
+                  },
+               };
+               Line { name, on, detail }
+            })
             .collect();
-         if !denied.is_empty() {
-            sections.push(Section {
-               title: format!("Denied in {channel_name} ({})", denied.len()),
-               text:  denied.join("\n"),
-            });
+         (*group, lines)
+      })
+      .collect()
+}
+
+fn subtitle(permissions: &Permissions, view: View, channel: &str) -> String {
+   match (view, &permissions.all) {
+      (View::Role(index), _) => {
+         format!(
+            "What {} grants on the server",
+            role_name(permissions, index)
+         )
+      },
+      (View::All, Some(all)) => format!("{all}, so every permission"),
+      (View::All, None) if permissions.timed_out => {
+         "Timed out, so only View Channels and Read Message History apply".to_owned()
+      },
+      (View::All, None) if permissions.channel.is_some() => {
+         format!("What they can do in #{channel}")
+      },
+      (View::All, None) => "What they can do on the server".to_owned(),
+   }
+}
+
+fn copy_text(title: &str, permissions: &Permissions, channel: &str) -> String {
+   let roles = std::iter::once(EVERYONE)
+      .chain(permissions.roles.iter().map(|role| role.name.as_str()))
+      .collect::<Vec<_>>()
+      .join(", ");
+   let mut text = format!(
+      "{title}\nRoles: {roles}\n{}",
+      subtitle(permissions, View::All, channel)
+   );
+   for (group, lines) in lines(permissions, View::All) {
+      text.push_str(&format!("\n\n{group}"));
+      for line in lines {
+         let mark = if line.on { '✓' } else { '✗' };
+         text.push_str(&format!("\n{mark} {}", line.name));
+         if !line.detail.is_empty() {
+            text.push_str(&format!(" ({})", line.detail));
          }
       }
-      if permissions.timed_out {
-         sections.push(Section {
-            title: String::new(),
-            text:  "Timed out, so only View Channels and Read Message History apply.".to_owned(),
+   }
+   text
+}
+
+fn pick_label(permissions: &Permissions, pick: usize) -> String {
+   match View::of_pick(pick) {
+      View::All => "All permissions".to_owned(),
+      View::Role(index) => role_name(permissions, index).to_owned(),
+   }
+}
+
+/// A row of the role list, Discord's sidebar style.
+fn role_row(label: &str, active: bool) -> Component {
+   Component::Button(Button {
+      label: label.to_owned(),
+      icon: None,
+      style: ButtonStyle::Ghost,
+      active,
+      disabled: false,
+   })
+}
+
+fn colored(value: &str, style: TextStyle, color: Option<u32>) -> Result<Node, String> {
+   Node::create(
+      0,
+      &Component::Text(Text {
+         value: value.to_owned(),
+         style,
+         color,
+      }),
+   )
+   .map_err(|err| err.name().to_owned())
+}
+
+/// A column, which takes the row's width left over by its siblings.
+fn cell(content: &Node) -> Result<Node, String> {
+   let cell = Node::create(0, &Component::Column(stack(Space::None, Align::Start)))
+      .map_err(|err| err.name().to_owned())?;
+   cell.insert(content, None);
+   Ok(cell)
+}
+
+/// The list for `view`: each group's name, then a row per permission with a
+/// red cross or green check and an info button (tagged `INFO + n`) saying
+/// why, and the text each info button shows.
+fn list_rows(permissions: &Permissions, view: View) -> Result<(Vec<Node>, Vec<String>), String> {
+   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
+   let mut nodes = Vec::new();
+   let mut details = Vec::new();
+   for (group, lines) in lines(permissions, view) {
+      nodes.push(colored(group, TextStyle::Label, None)?);
+      for line in lines {
+         let row =
+            Node::create(0, &Component::Row(stack(Space::Md, Align::Center))).map_err(fail)?;
+         let mark = if line.on { ALLOWED } else { DENIED };
+         let mark = Node::create(0, &Component::Icon(Icon::Svg(mark.to_owned()))).map_err(fail)?;
+         row.insert(&mark, None);
+         row.insert(&cell(&colored(line.name, TextStyle::Body, None)?)?, None);
+         let tag = INFO + u32::try_from(details.len()).map_err(|err| err.to_string())?;
+         let info = Node::create(
+            tag,
+            &Component::Button(Button {
+               label:    "Why".to_owned(),
+               icon:     Some(Icon::Mana("CircleInformation".to_owned())),
+               style:    ButtonStyle::Icon,
+               active:   false,
+               disabled: false,
+            }),
+         )
+         .map_err(fail)?;
+         row.insert(&info, None);
+         nodes.push(row);
+         nodes.push(Node::create(0, &Component::Divider).map_err(fail)?);
+         let state = if line.on { "Allowed" } else { "Denied" };
+         details.push(if line.detail.is_empty() {
+            format!("{}: {state}", line.name)
+         } else {
+            format!("{}: {state}, {}", line.name, line.detail)
          });
       }
    }
-   (title, sections)
-}
-
-fn copy_text_for(title: &str, sections: &[Section]) -> String {
-   format!(
-      "{title}\n\n{}",
-      sections
-         .iter()
-         .map(|section| {
-            if section.title.is_empty() {
-               section.text.clone()
-            } else {
-               format!("{}\n{}", section.title, section.text)
-            }
-         })
-         .collect::<Vec<_>>()
-         .join("\n\n")
-   )
+   Ok((nodes, details))
 }
 
 struct Page {
    _mounted: Mounted,
-   copy:     String,
+   shown:    Option<Shown>,
+}
+
+/// The parts of a permissions dialog that change with the role picked.
+struct Shown {
+   permissions: Permissions,
+   channel:     String,
+   copy:        String,
+   view:        View,
+   roles:       Vec<Node>,
+   heading:     Node,
+   list:        Node,
+   rows:        Vec<Node>,
+   details:     Vec<String>,
+}
+
+impl Shown {
+   fn pick(&mut self, pick: usize) -> Result<(), String> {
+      let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
+      let view = View::of_pick(pick);
+      if view == self.view || pick >= self.roles.len() {
+         return Ok(());
+      }
+      let (rows, details) = list_rows(&self.permissions, view)?;
+      for (at, role) in self.roles.iter().enumerate() {
+         role
+            .update(&role_row(&pick_label(&self.permissions, at), at == pick))
+            .map_err(fail)?;
+      }
+      self
+         .heading
+         .update(&Component::Text(Text {
+            value: subtitle(&self.permissions, view, &self.channel),
+            style: TextStyle::Muted,
+            color: None,
+         }))
+         .map_err(fail)?;
+      for row in self.rows.drain(..) {
+         self.list.remove(&row);
+      }
+      for row in &rows {
+         self.list.insert(row, None);
+      }
+      self.rows = rows;
+      self.details = details;
+      self.view = view;
+      Ok(())
+   }
 }
 
 const SUMMARY_TTL_MS: u64 = 30_000;
@@ -608,52 +765,122 @@ fn stack(gap: Space, align: Align) -> Stack {
    }
 }
 
-fn text_node(value: &str, style: TextStyle, tag: u32) -> Result<Node, String> {
-   Node::create(
-      tag,
-      &Component::Text(Text {
-         value: value.to_owned(),
-         style,
-         color: None,
+/// Opens Discord's dialog for `permissions`: the member's roles listed on
+/// the left (every role together first), and what the pick allows on the
+/// right.
+fn open(title: &str, channel: &str, permissions: Permissions) -> Result<(), String> {
+   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
+   let root =
+      Node::create(PAGE_TAG, &Component::Row(stack(Space::Lg, Align::Start))).map_err(fail)?;
+   let side =
+      Node::create(0, &Component::Column(stack(Space::Xs, Align::Stretch))).map_err(fail)?;
+   let mut roles = Vec::new();
+   for pick in 0..=permissions.roles.len() + 1 {
+      let tag = ROLE + u32::try_from(pick).map_err(|err| err.to_string())?;
+      let role =
+         Node::create(tag, &role_row(&pick_label(&permissions, pick), pick == 0)).map_err(fail)?;
+      side.insert(&role, None);
+      roles.push(role);
+   }
+   // A row around the list keeps it as wide as its longest role.
+   let left = Node::create(0, &Component::Row(stack(Space::None, Align::Start))).map_err(fail)?;
+   left.insert(&side, None);
+   root.insert(&left, None);
+   let right =
+      Node::create(0, &Component::Column(stack(Space::Sm, Align::Stretch))).map_err(fail)?;
+   let heading = colored(
+      &subtitle(&permissions, View::All, channel),
+      TextStyle::Muted,
+      None,
+   )?;
+   right.insert(&heading, None);
+   let list = Node::create(
+      0,
+      &Component::Scroll(Scroll {
+         max_height: Some(460),
+         columns:    1,
       }),
    )
-   .map_err(|err| err.name().to_owned())
+   .map_err(fail)?;
+   let (rows, details) = list_rows(&permissions, View::All)?;
+   for row in &rows {
+      list.insert(row, None);
+   }
+   right.insert(&list, None);
+   root.insert(&right, None);
+   let mounted = dialog(title, None, &root, true)?;
+   PAGE.set(Some(Page {
+      _mounted: mounted,
+      shown:    Some(Shown {
+         copy: copy_text(title, &permissions, channel),
+         permissions,
+         channel: channel.to_owned(),
+         view: View::All,
+         roles,
+         heading,
+         list,
+         rows,
+         details,
+      }),
+   }));
+   Ok(())
 }
 
-fn open(title: &str, sections: &[Section]) -> Result<(), String> {
+/// `root` in Discord's dialog, with Copy (when there is something to copy)
+/// and Close in its footer.
+fn dialog(
+   title: &str,
+   subtitle: Option<String>,
+   root: &Node,
+   copyable: bool,
+) -> Result<Mounted, String> {
+   let fail = |err: sunbird::plugin::ui::UiError| err.name().to_owned();
+   let footer = Node::create(0, &Component::Row(stack(Space::Sm, Align::Center))).map_err(fail)?;
+   let buttons = [
+      (COPY, "Copy", ButtonStyle::Secondary),
+      (CLOSE, "Close", ButtonStyle::Primary),
+   ];
+   for (tag, label, style) in buttons
+      .into_iter()
+      .filter(|(tag, ..)| copyable || *tag != COPY)
+   {
+      let button = Node::create(
+         tag,
+         &Component::Button(Button {
+            label: label.to_owned(),
+            icon: None,
+            style,
+            active: false,
+            disabled: false,
+         }),
+      )
+      .map_err(fail)?;
+      footer.insert(&button, None);
+   }
+   open_dialog(
+      &Dialog {
+         title: title.to_owned(),
+         subtitle,
+         size: DialogSize::Large,
+      },
+      root,
+      Some(&footer),
+   )
+   .map_err(fail)
+}
+
+/// Opens a dialog saying why the permissions couldn't be read.
+fn open_error(title: &str, reason: &str) -> Result<(), String> {
    let root = Node::create(
-      u32::from(Hook::Page),
+      PAGE_TAG,
       &Component::Column(stack(Space::Md, Align::Stretch)),
    )
    .map_err(|err| err.name().to_owned())?;
-   let button = Node::create(
-      u32::from(Hook::Copy),
-      &Component::Button(Button {
-         label:    "Copy".to_owned(),
-         icon:     None,
-         style:    ButtonStyle::Secondary,
-         active:   false,
-         disabled: false,
-      }),
-   )
-   .map_err(|err| err.name().to_owned())?;
-   root.insert(&button, None);
-   for (index, section) in sections.iter().enumerate() {
-      if !section.title.is_empty() {
-         root.insert(
-            &text_node(&section.title, TextStyle::Label, 100 + index as u32)?,
-            None,
-         );
-      }
-      root.insert(
-         &text_node(&section.text, TextStyle::Body, 200 + index as u32)?,
-         None,
-      );
-   }
-   let mounted = open_page(title, &root).map_err(|err| err.name())?;
+   root.insert(&colored(reason, TextStyle::Body, None)?, None);
+   let mounted = dialog(title, None, &root, false)?;
    PAGE.set(Some(Page {
       _mounted: mounted,
-      copy:     copy_text_for(title, sections),
+      shown:    None,
    }));
    Ok(())
 }
@@ -722,11 +949,18 @@ async fn load(channel_id: u64, user_id: u64, now_ms: u64) -> Result<Loaded, Stri
       channel_id
    };
 
-   let overwrites = row_value(
-      "channel_overwrites",
-      &format!("{}:{}", pad(guild_id), pad(source)),
-   )
-   .await?
+   let key = format!("{}:{}", pad(guild_id), pad(source));
+   let row = if source == channel_id {
+      Value::parse(&channel_raw)
+   } else {
+      row_value("channels", &key).await?
+   };
+   // Caches from 2.0.101321 have no `channel_overwrites` table and keep them
+   // in the channel's row; the table is for caches that still have one.
+   let overwrites = match row.and_then(|row| row.get("permission_overwrites")) {
+      Some(overwrites) => Some(overwrites),
+      None => row_value("channel_overwrites", &key).await.ok().flatten(),
+   }
    .filter(|value| value.kind() == sunbird::plugin::json::Kind::Array)
    .map(|value| value.items())
    .unwrap_or_default();
@@ -793,14 +1027,13 @@ struct PermissionsViewer;
 
 #[sunbird_sdk::plugin(
    grants: [gateway],
-   tags: Hook,
    description: "Shows someone's roles and permissions on a server and in a channel",
-   version: "1.0.2",
+   version: "1.0.3",
    author: "yuax",
 )]
 impl Plugin for PermissionsViewer {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(u32::from(Hook::Page), &MessageAction {
+      let action = add_message_action(PAGE_TAG, &MessageAction {
          row:         Choice {
             label:  "View Permissions".to_owned(),
             icon:   Some(Icon::Mana("PaperLock".to_owned())),
@@ -812,24 +1045,47 @@ impl Plugin for PermissionsViewer {
       })
       .map_err(|err| err.name())?;
       ACTION.set(Some(action));
-      let section = add_profile_section(u32::from(Hook::Section), "Permissions", 0)
-         .map_err(|err| err.name())?;
+      let section = add_profile_section(SECTION_TAG, "Permissions", 0).map_err(|err| err.name())?;
       SECTION.set(Some(section));
       Ok(())
    }
 
-   async fn ui_event(tag: Hook, event: Event, _place: Place) {
-      if tag == Hook::Copy && matches!(event, Event::Press) {
-         PAGE.with_borrow(|page| {
-            if let Some(page) = page.as_ref() {
-               copy(&page.copy);
-               toast("Copied permissions");
-            }
-         });
+   async fn ui_event(tag: u32, event: Event, _place: Place) {
+      match (tag, event) {
+         (CLOSE, Event::Press) | (PAGE_TAG, Event::Dismissed) => {
+            PAGE.take();
+         },
+         (COPY, Event::Press) => {
+            PAGE.with_borrow(|page| {
+               if let Some(shown) = page.as_ref().and_then(|page| page.shown.as_ref()) {
+                  copy(&shown.copy);
+                  toast("Copied permissions");
+               }
+            });
+         },
+         (INFO.., Event::Press) => {
+            PAGE.with_borrow(|page| {
+               if let Some(shown) = page.as_ref().and_then(|page| page.shown.as_ref())
+                  && let Some(detail) = shown.details.get((tag - INFO) as usize)
+               {
+                  toast(detail);
+               }
+            });
+         },
+         (ROLE.., Event::Press) => {
+            PAGE.with_borrow_mut(|page| {
+               if let Some(shown) = page.as_mut().and_then(|page| page.shown.as_mut())
+                  && let Err(err) = shown.pick((tag - ROLE) as usize)
+               {
+                  write(Level::Warn, &format!("permissions-viewer: {err}"));
+               }
+            });
+         },
+         _ => {},
       }
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
       let Some(channel_id) = current_place().channel else {
          toast("This message is not cached");
          return;
@@ -875,14 +1131,9 @@ impl Plugin for PermissionsViewer {
       match load(channel_id, author.id, now()).await {
          Ok(loaded) => {
             let name = member_name(&loaded.member, &author);
-            let title = format!("Permissions · {name}");
-            let sections = build_sections(
-               loaded.channel.name.as_deref().unwrap_or("channel"),
-               &name,
-               &loaded.permissions,
-            )
-            .1;
-            if let Err(err) = open(&title, &sections) {
+            let title = format!("{name} Permissions");
+            let channel = loaded.channel.name.as_deref().unwrap_or("channel");
+            if let Err(err) = open(&title, channel, loaded.permissions) {
                write(
                   Level::Warn,
                   &format!("permissions-viewer: open page failed: {err}"),
@@ -890,12 +1141,8 @@ impl Plugin for PermissionsViewer {
             }
          },
          Err(reason) => {
-            let title = format!("Permissions · {}", author_name(&author));
-            let sections = vec![Section {
-               title: String::new(),
-               text:  reason,
-            }];
-            if let Err(err) = open(&title, &sections) {
+            let title = format!("{} Permissions", author_name(&author));
+            if let Err(err) = open_error(&title, &reason) {
                write(
                   Level::Warn,
                   &format!("permissions-viewer: open page failed: {err}"),
@@ -905,14 +1152,14 @@ impl Plugin for PermissionsViewer {
       }
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn render(_tag: u32, id: u64) -> Option<Rendered> {
       let key = (current_place().channel?, id);
       let summary = SUMMARY.with_borrow(|summary| summary.get(&key).cloned());
       let stale = summary
          .as_ref()
          .is_none_or(|(_, at)| now().saturating_sub(*at) > SUMMARY_TTL_MS);
       if stale && PENDING.with_borrow_mut(|pending| pending.insert(key)) {
-         defer(u32::from(Hook::Section), id);
+         defer(SECTION_TAG, id);
       }
       let (text, _) = summary?;
       if text.is_empty() {
@@ -928,7 +1175,7 @@ impl Plugin for PermissionsViewer {
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
+   async fn deferred(_tag: u32, id: u64) {
       let Some(channel_id) = current_place().channel else {
          return;
       };

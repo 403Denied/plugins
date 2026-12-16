@@ -20,7 +20,7 @@ publish = false
 
 [workspace.dependencies]
 # The SDK and plugin-pack come from this sunbird commit (CI reads the rev from here).
-sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "de415958b80111ed5f5f2e121dac14a74a66328b" }
 
 [profile.release]
 codegen-units = 1
