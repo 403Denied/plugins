@@ -12,6 +12,7 @@ Larger [Sunbird](https://github.com/sunbird-tools/sunbird) plugins, built here a
 | [`platform-indicators`](platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`relationship-notifier`](relationship-notifier) | Notifies you when you lose a friend, a friend request, a server or a group |
 | [`reviewdb`](reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`server-details`](server-details) | Right-click a server for Server Info, friends, blocked and ignored users. Extra details on hover are optional. |
 
 ## Building
 

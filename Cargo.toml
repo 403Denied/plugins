@@ -8,6 +8,7 @@ members  = [
   "platform-indicators",
   "relationship-notifier",
   "reviewdb",
+  "server-details",
   "shader-background",
 ]
 # A native library for Discord's own process, built for desktop targets on its own.

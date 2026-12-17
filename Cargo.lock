@@ -249,6 +249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "server-details"
+version = "1.0.5"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "shader-background"
 version = "0.1.0"
 dependencies = [
