@@ -220,7 +220,9 @@ fn review_row(user: u64, review: &Review, known: &Known) -> Result<Node, String>
    content.insert(&header, None);
    let (text, images) = media(&review.comment);
    if !text.is_empty() {
-      content.insert(&text_node(&text, TextStyle::Body, next_tag())?, None);
+      let body = Node::create_markup(next_tag(), &text)
+         .or_else(|_| text_node(&text, TextStyle::Body, next_tag()))?;
+      content.insert(&body, None);
    }
    for url in images {
       if let Ok(picture) = image_node(&url, 280, 160, next_tag()) {
@@ -255,8 +257,8 @@ fn review_row(user: u64, review: &Review, known: &Known) -> Result<Node, String>
       .and_then(|votes| votes.get(&review.id).copied());
    let arrows = group(Space::None, Align::End)?;
    for (label, name, up) in [
-      ("▲", "ChevronSmallUp", true),
-      ("▼", "ChevronSmallDown", false),
+      ("Upvote", "ChevronSmallUp", true),
+      ("Downvote", "ChevronSmallDown", false),
    ] {
       let action = Action::Vote(user, review.clone(), up);
       arrows.insert(
@@ -275,12 +277,20 @@ fn review_row(user: u64, review: &Review, known: &Known) -> Result<Node, String>
    votes.insert(&arrows, None);
    entry.insert(&votes, None);
    let tools = actions(user, review)?;
-   let bar = line(Space::Xs, Align::Center)?;
-   for tool in &tools {
-      bar.insert(tool, None);
+   if let Ok(hover) = Node::create_hover_row(next_tag()) {
+      hover.insert(&entry, None);
+      for tool in &tools {
+         hover.insert(tool, None);
+      }
+      Ok(hover)
+   } else {
+      let bar = line(Space::Xs, Align::Center)?;
+      for tool in &tools {
+         bar.insert(tool, None);
+      }
+      content.insert(&bar, None);
+      Ok(entry)
    }
-   content.insert(&bar, None);
-   Ok(entry)
 }
 
 /// Page numbers as pills, the current one filled, between chevrons.

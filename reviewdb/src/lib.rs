@@ -1394,8 +1394,11 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http],
    description: "Adds a ReviewDB tab to user profiles",
-   version: "0.3.0",
+   version: "0.3.1",
    author: "mantikafasi",
+   // The SDK this plugin pins is newer than the workspace's: its hover row
+   // and markup nodes load only on Sunbird built from that commit on.
+   min_sunbird: "2026.12.17.1729",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {
