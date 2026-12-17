@@ -89,10 +89,10 @@ const RETRY_MS: u64 = 30_000;
 const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
 
 const LABEL: u32 = 0xFFB5_BAC1;
-const VALUE: u32 = 0xFFFF_FFFF;
 /// Discord's online and member counts' dots, as on an invite.
 const ONLINE_DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="15" cy="10" r="4" fill="#23a55a"/></svg>"##;
 const MEMBERS_DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path fill="#80848e" fill-rule="evenodd" d="M15 6a4 4 0 1 1 0 8a4 4 0 1 1 0-8zm0 1.8a2.2 2.2 0 1 0 0 4.4a2.2 2.2 0 1 0 0-4.4z"/></svg>"##;
+const VALUE: u32 = 0xFFFF_FFFF;
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -129,12 +129,14 @@ impl Hook {
 
 #[derive(Clone, Default)]
 struct Entry {
+   guild:        u64,
    name:         String,
    icon:         Option<String>,
    vanity:       Option<String>,
    verification: Option<u64>,
    tier:         Option<u64>,
    owner:        Option<String>,
+   owner_id:     Option<u64>,
    created:      Option<u64>,
    joined:       Option<u64>,
    members:      Option<u64>,
@@ -261,7 +263,8 @@ async fn load(guild: u64) -> Result<Entry, String> {
    let props = properties.as_ref().unwrap_or(&data);
    let text = |key: &str| props.get(key)?.text().filter(|s| !s.is_empty());
    let number = |key: &str| props.get(key)?.unsigned();
-   let owner = match props.get("owner_id").and_then(|v| id_of(&v)) {
+   let owner_id = props.get("owner_id").and_then(|v| id_of(&v));
+   let owner = match owner_id {
       Some(id) => user_name(&pad(id)).await.or_else(|| Some(id.to_string())),
       None => None,
    };
@@ -274,6 +277,7 @@ async fn load(guild: u64) -> Result<Entry, String> {
       None => joined_from_members(guild).await,
    };
    Ok(Entry {
+      guild,
       name: text("name").unwrap_or_else(|| "Server".to_owned()),
       icon: text("icon")
          .map(|hash| format!("https://cdn.discordapp.com/icons/{guild}/{hash}.png?size=64")),
@@ -281,6 +285,7 @@ async fn load(guild: u64) -> Result<Entry, String> {
       verification: number("verification_level"),
       tier: number("premium_tier"),
       owner,
+      owner_id,
       joined,
       created: Some((guild >> 22) + DISCORD_EPOCH_MS),
       members: data
@@ -722,6 +727,17 @@ fn scroll(columns: u8) -> Result<Node, UiError> {
    }))
 }
 
+/// `markup` drawn as Discord draws a message, or `plain` on a Sunbird that
+/// can't.
+fn value(plain: Option<String>, markup: Option<String>) -> Result<Node, UiError> {
+   if let Some(markup) = markup
+      && let Ok(node) = Node::create_markup(Hook::Dialog.into(), &markup)
+   {
+      return Ok(node);
+   }
+   text(plain.as_deref().unwrap_or("—"), TextStyle::Body)
+}
+
 fn details(entry: &Entry) -> Result<Node, UiError> {
    let grid = scroll(3)?;
    let boosts = entry.boosts.map(|count| {
@@ -730,20 +746,22 @@ fn details(entry: &Entry) -> Result<Node, UiError> {
          None => count.to_string(),
       }
    });
-   for (label, value) in [
-      ("Server Owner", entry.owner.clone()),
-      ("Created At", entry.created.map(timestamp)),
-      ("Joined At", entry.joined.map(timestamp)),
-      ("Vanity Link", entry.vanity.clone()),
-      ("Preferred Locale", entry.locale.clone()),
-      ("Verification Level", entry.verification.and_then(verification)),
-      ("Server Boosts", boosts),
-      ("Channels", entry.channels.map(|n| n.to_string())),
-      ("Roles", entry.roles.map(|n| n.to_string())),
+   let time = |ms: Option<u64>| (ms.map(timestamp), ms.map(|ms| format!("<t:{}:f>", ms / 1000)));
+   let same = |plain: Option<String>| (plain.clone(), plain);
+   for (label, (plain, markup)) in [
+      ("Server Owner", (entry.owner.clone(), entry.owner_id.map(|id| format!("<@{id}>")))),
+      ("Created At", time(entry.created)),
+      ("Joined At", time(entry.joined)),
+      ("Vanity Link", same(entry.vanity.clone())),
+      ("Preferred Locale", same(entry.locale.clone())),
+      ("Verification Level", same(entry.verification.and_then(verification))),
+      ("Server Boosts", same(boosts)),
+      ("Channels", same(entry.channels.map(|n| n.to_string()))),
+      ("Roles", same(entry.roles.map(|n| n.to_string()))),
    ] {
       let field = node(Component::Column(stack(Space::Xs, Align::Stretch)))?;
       field.insert(&text(label, TextStyle::Label)?, None);
-      field.insert(&text(value.as_deref().unwrap_or("—"), TextStyle::Body)?, None);
+      field.insert(&value(plain, markup)?, None);
       grid.insert(&field, None);
    }
    Ok(grid)
@@ -763,8 +781,9 @@ impl Page {
    fn open(entry: Entry, people: Option<People>) -> Result<Self, UiError> {
       let root = node(Component::Column(stack(Space::Md, Align::Stretch)))?;
       let header = node(Component::Row(stack(Space::Md, Align::Center)))?;
-      if let Some(url) = &entry.icon
-         && let Ok(icon) = picture(url, 48)
+      // Discord's own icon, which draws the acronym of a server without one.
+      if let Ok(icon) = Node::create_server_icon(Hook::Dialog.into(), entry.guild, 50)
+         .or_else(|err| entry.icon.as_deref().map_or(Err(err), |url| picture(url, 48)))
       {
          header.insert(&icon, None);
       }
@@ -861,8 +880,11 @@ struct ServerDetails;
    grants: [gateway, discord_read],
    settings: Options,
    description: "Right-click a server for Server Info, friends, blocked and ignored users. Optionally show details on hover.",
-   version: "1.0.5",
+   version: "1.0.6",
    author: "TheKingOppaiDragon",
+   // The SDK this plugin pins is newer than the workspace's: its markup and
+   // server icon nodes load only on Sunbird built from that commit on.
+   min_sunbird: "2026.12.17.1452",
 )]
 impl Plugin for ServerDetails {
    async fn init() -> Result<(), String> {

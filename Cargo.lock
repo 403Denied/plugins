@@ -190,7 +190,7 @@ dependencies = [
 name = "reviewdb"
 version = "0.3.1"
 dependencies = [
- "sunbird-sdk 0.8.5",
+ "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=f4786588336869ee39e18f1ed2527e487df0bebe)",
 ]
 
 [[package]]
@@ -250,9 +250,9 @@ dependencies = [
 
 [[package]]
 name = "server-details"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
- "sunbird-sdk 0.8.4",
+ "sunbird-sdk 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=441d5de4d900a3e859b3a45ff912db5763d029c8)",
 ]
 
 [[package]]
@@ -275,9 +275,19 @@ dependencies = [
 [[package]]
 name = "sunbird-sdk"
 version = "0.8.5"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=441d5de4d900a3e859b3a45ff912db5763d029c8#441d5de4d900a3e859b3a45ff912db5763d029c8"
+dependencies = [
+ "sunbird-sdk-macros 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=441d5de4d900a3e859b3a45ff912db5763d029c8)",
+ "talc",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "sunbird-sdk"
+version = "0.8.5"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=f4786588336869ee39e18f1ed2527e487df0bebe#f4786588336869ee39e18f1ed2527e487df0bebe"
 dependencies = [
- "sunbird-sdk-macros 0.8.5",
+ "sunbird-sdk-macros 0.8.5 (git+https://github.com/sunbird-tools/sunbird?rev=f4786588336869ee39e18f1ed2527e487df0bebe)",
  "talc",
  "wit-bindgen",
 ]
@@ -286,6 +296,18 @@ dependencies = [
 name = "sunbird-sdk-macros"
 version = "0.8.4"
 source = "git+https://github.com/sunbird-tools/sunbird?rev=de415958b80111ed5f5f2e121dac14a74a66328b#de415958b80111ed5f5f2e121dac14a74a66328b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn",
+]
+
+[[package]]
+name = "sunbird-sdk-macros"
+version = "0.8.5"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=441d5de4d900a3e859b3a45ff912db5763d029c8#441d5de4d900a3e859b3a45ff912db5763d029c8"
 dependencies = [
  "proc-macro2",
  "quote",

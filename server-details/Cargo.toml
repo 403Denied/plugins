@@ -1,6 +1,6 @@
 [package]
 name              = "server-details"
-version           = "1.0.5"
+version           = "1.0.6"
 edition.workspace = true
 publish.workspace = true
 
@@ -8,4 +8,4 @@ publish.workspace = true
 crate-type = [ "cdylib" ]
 
 [dependencies]
-sunbird-sdk = { workspace = true }
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "441d5de4d900a3e859b3a45ff912db5763d029c8" }
