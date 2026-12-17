@@ -240,6 +240,7 @@ fn revoke(range: &Range<u32>) {
 }
 
 fn forget_login() {
+   update_settings();
    LOGINS.with_borrow_mut(|logins| *logins += 1);
    PROFILES.with_borrow_mut(|profiles| {
       for known in profiles.values_mut() {
@@ -257,6 +258,9 @@ fn token() -> String {
       .unwrap_or_default();
    if !stored.is_empty() {
       return stored;
+   }
+   if storage::get("ignorePastedToken").is_some() {
+      return String::new();
    }
    match get_setting("token") {
       SettingValue::Text(text) => text.trim().to_owned(),
@@ -320,17 +324,13 @@ async fn call<T: FromJson + std::fmt::Debug>(
 
 fn logout(why: &str) {
    storage::delete("token");
+   // The settings API can read a pasted token but only its owner can clear it.
+   // Never fall back to that token after logging out or an expired login.
+   if !token().is_empty() {
+      let _ = storage::set("ignorePastedToken", "true");
+   }
    if !why.is_empty() {
-      let pasted = match get_setting("token") {
-         SettingValue::Text(text) => text.trim().to_owned(),
-         _ => String::new(),
-      };
-      let text = if !pasted.is_empty() {
-         format!("{why}, but a pasted token is still set")
-      } else {
-         why.to_owned()
-      };
-      toast(&text);
+      toast(why);
    }
    forget_login();
 }
@@ -1303,71 +1303,79 @@ async fn check_inbox() {
    }
 }
 
+fn update_settings() {
+   let logged_in = !token().is_empty();
+   let (key, action, status) = if logged_in {
+      ("logout", "Log out", "Logged in")
+   } else {
+      ("login", "Log in", "Not logged in")
+   };
+   define_settings(&[
+      Spec {
+         key:         key.to_owned(),
+         title:       action.to_owned(),
+         description: Some(format!("ReviewDB account\n{status}")),
+         kind:        Kind::Button(None),
+      },
+      Spec {
+         key:         "token".to_owned(),
+         title:       "Manual token (advanced)".to_owned(),
+         description: Some("Only enter a token if you can't log in with Discord.".to_owned()),
+         kind:        Kind::Secret(String::new()),
+      },
+      Spec {
+         key:         "blocks".to_owned(),
+         title:       "Manage blocks".to_owned(),
+         description: Some(
+            "Blocked users\nView or unblock people you've blocked on ReviewDB.".to_owned(),
+         ),
+         kind:        Kind::Button(None),
+      },
+      Spec {
+         key:         "disableAds".to_owned(),
+         title:       "Hide ReviewDB ads".to_owned(),
+         description: None,
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "disableWarnings".to_owned(),
+         title:       "Hide ReviewDB warnings".to_owned(),
+         description: None,
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "notify".to_owned(),
+         title:       "New review notices".to_owned(),
+         description: Some("Check for new reviews when Discord starts.".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: true,
+            holds:   None,
+         }),
+      },
+   ]);
+}
+
 struct ReviewDb;
 
 #[sunbird_sdk::plugin(
    grants: [discord_write, http],
    description: "Adds a ReviewDB tab to user profiles",
-   version: "0.2.5",
+   version: "0.2.6",
    author: "mantikafasi",
 )]
 impl Plugin for ReviewDb {
    async fn init() -> Result<(), String> {
-      define_settings(&[
-         Spec {
-            key:         "disableAds".to_owned(),
-            title:       "Hide ReviewDB ads".to_owned(),
-            description: None,
-            kind:        Kind::Switch(SwitchSpec {
-               default: false,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "disableWarnings".to_owned(),
-            title:       "Hide ReviewDB warnings".to_owned(),
-            description: None,
-            kind:        Kind::Switch(SwitchSpec {
-               default: false,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "notify".to_owned(),
-            title:       "New review notices".to_owned(),
-            description: Some("Say when someone reviewed you, at start".to_owned()),
-            kind:        Kind::Switch(SwitchSpec {
-               default: true,
-               holds:   None,
-            }),
-         },
-         Spec {
-            key:         "token".to_owned(),
-            title:       "ReviewDB token".to_owned(),
-            description: Some(
-               "Only if logging in with Discord doesn't work: paste a token here".to_owned(),
-            ),
-            kind:        Kind::Secret(String::new()),
-         },
-         Spec {
-            key:         "login".to_owned(),
-            title:       "Log in to ReviewDB".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-         Spec {
-            key:         "logout".to_owned(),
-            title:       "Log out of ReviewDB".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-         Spec {
-            key:         "blocks".to_owned(),
-            title:       "Blocked ReviewDB users".to_owned(),
-            description: None,
-            kind:        Kind::Button(None),
-         },
-      ]);
+      update_settings();
+      // A saved manual token becomes readable only after its first definition.
+      if !token().is_empty() {
+         update_settings();
+      }
       match add_profile_tab(TAB_TAG, "Reviews", 0) {
          Ok(tab) => TAB.set(Some(tab)),
          Err(err) => write(Level::Warn, &format!("tab: {}", err.name())),
@@ -1382,9 +1390,11 @@ impl Plugin for ReviewDb {
    async fn setting_changed(key: String, value: SettingValue) {
       if key == "token"
          && let SettingValue::Text(text) = value
-         && !text.trim().is_empty()
       {
-         storage::delete("token");
+         if !text.trim().is_empty() {
+            storage::delete("token");
+         }
+         storage::delete("ignorePastedToken");
          forget_login();
          reload_all().await;
       }
