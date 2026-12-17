@@ -32,6 +32,7 @@ use sunbird::plugin::{
       Image,
       Input,
       InputStyle,
+      MenuTarget,
       Mounted,
       Node,
       Space,
@@ -75,6 +76,7 @@ struct Review {
    id:        u64,
    sender:    Sender,
    comment:   String,
+   #[json(rename = "type")]
    #[json(default)]
    type_:     u32,
    #[json(default)]
@@ -491,7 +493,7 @@ fn date(timestamp: u64) -> String {
    if month <= 2 {
       year += 1;
    }
-   format!("{year:04}-{month:02}-{day:02}")
+   format!("{day:02}.{month:02}.{year:04}")
 }
 
 /// Image links in a review, shown as pictures, and the text without a lone
@@ -602,6 +604,26 @@ fn column(gap: Space, align: Align) -> Node {
       .unwrap_or_else(|_| Node::create(0, &Component::Column(stack(gap, align))).unwrap())
 }
 
+mod desktop;
+
+fn on_desktop() -> bool {
+   use sunbird::plugin::types::Platform;
+   !matches!(
+      sunbird::plugin::host::running_on(),
+      Platform::Android | Platform::Ios
+   )
+}
+
+/// Opens `user`'s reviews once their first page has loaded, so the dialog
+/// opens with its count in the title.
+async fn open_desktop(user: u64) {
+   desktop::reset(user);
+   refresh(user).await;
+   if let Err(err) = desktop::open(user) {
+      toast(&err);
+   }
+}
+
 fn ensure_ui(user: u64) -> Result<(), String> {
    let need =
       PROFILES.with_borrow(|profiles| profiles.get(&user).is_none_or(|known| known.ui.is_none()));
@@ -628,7 +650,11 @@ fn ensure_ui(user: u64) -> Result<(), String> {
 
 fn build(user: u64) -> Result<(), String> {
    let first = NEXT_TAG.with_borrow(|tag| *tag);
-   let built = build_nodes(user);
+   let built = if on_desktop() {
+      desktop::draw(user)
+   } else {
+      build_nodes(user)
+   };
    let fresh = first..NEXT_TAG.with_borrow(|tag| *tag);
    if built.is_err() {
       revoke(&fresh);
@@ -887,7 +913,9 @@ fn build_nodes(user: u64) -> Result<(), String> {
 }
 
 fn render(user: u64) {
-   let _ = build(user);
+   if let Err(err) = build(user) {
+      toast(&err);
+   }
 }
 
 async fn refresh(user: u64) {
@@ -1366,7 +1394,7 @@ struct ReviewDb;
 #[sunbird_sdk::plugin(
    grants: [discord_write, http],
    description: "Adds a ReviewDB tab to user profiles",
-   version: "0.2.6",
+   version: "0.3.0",
    author: "mantikafasi",
 )]
 impl Plugin for ReviewDb {
@@ -1375,6 +1403,9 @@ impl Plugin for ReviewDb {
       // A saved manual token becomes readable only after its first definition.
       if !token().is_empty() {
          update_settings();
+      }
+      if on_desktop() {
+         desktop::register_menu();
       }
       match add_profile_tab(TAB_TAG, "Reviews", 0) {
          Ok(tab) => TAB.set(Some(tab)),
@@ -1412,14 +1443,20 @@ impl Plugin for ReviewDb {
       }
    }
 
+   async fn menu_action(_tag: u32, _child: Option<u32>, _target: MenuTarget, user: u64) {
+      open_desktop(user).await;
+   }
+
    async fn ui_event(tag: u32, event: Event, _place: Place) {
       match event {
+         Event::Opened(user) if on_desktop() => open_desktop(user).await,
          Event::Opened(user) => {
             if let Err(err) = ensure_ui(user) {
                write(Level::Warn, &format!("show tab: {err}"));
             }
             let _ = refresh(user).await;
          },
+         Event::Dismissed if on_desktop() => desktop::dismiss(tag),
          Event::Press => {
             let action = TAGS.with_borrow(|tags| tags.get(&tag).cloned());
             match action {
