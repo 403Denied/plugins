@@ -24,6 +24,7 @@
 //! - `0x94`: its corner radius
 
 use std::{
+   cell::Cell,
    collections::HashMap,
    sync::{
       OnceLock,
@@ -66,6 +67,12 @@ static FOUND: OnceLock<Found> = OnceLock::new();
 static SWAPPED: AtomicU64 = AtomicU64::new(0);
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static LAST_ROLE: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+   /// Whether the mention being built pushed its dot, which the join reads:
+   /// Discord reaches the join by several paths that skip the dot.
+   static DOT_PUSHED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone, Copy)]
 enum Icon {
@@ -310,7 +317,7 @@ fn cdn_settings(found: &Found, sp: usize) -> Option<usize> {
    if context < 0x1_0000 {
       return None;
    }
-   let settings = context + 0x40;
+   let settings = context + found.cdn_settings;
    // SAFETY: the context Phoenix keeps there for the mention's caller.
    let (ptr, len) = unsafe {
       (
@@ -337,12 +344,16 @@ pub fn stats() -> String {
 }
 
 /// At the start of the push: `x1` is the box, `x30` where it returns to, and
-/// `x28` the caller's mention, whose role id is at `0x20`.
+/// the caller's mention in `found.mention`, its role id at `0x20`.
 fn on_push(ctx: &mut Context) {
    let Some(found) = FOUND.get() else {
       return;
    };
-   if ctx.x[30] as usize != found.dot_return || ctx.x[1] == 0 {
+   if ctx.x[30] as usize != found.dot_return {
+      return;
+   }
+   DOT_PUSHED.set(true);
+   if ctx.x[1] == 0 {
       return;
    }
    let item = ctx.x[1] as *mut u8;
@@ -363,11 +374,12 @@ fn on_push(ctx: &mut Context) {
       return;
    }
    SEEN.fetch_add(1, Ordering::Relaxed);
-   let mention = ctx.x[28] as usize;
+   let mention = ctx.x.get(found.mention).copied().unwrap_or_default() as usize;
    if mention == 0 {
       return;
    }
-   // SAFETY: the dot is built for the mention in `x28`, live in the caller.
+   // SAFETY: the dot is built for the mention in that register, live in the
+   // caller.
    let role = unsafe { (mention as *const u64).add(4).read() };
    LAST_ROLE.store(role, Ordering::Relaxed);
    let Some(content) = icon_content(found, ctx.sp(), role) else {
@@ -399,7 +411,9 @@ fn image_content(
 ) -> Option<[u8; 0x38]> {
    let mut image = [0u64; 4];
    let settings = cdn_settings(found, sp)?;
-   let mut cdn = [0u8; 0x70];
+   // Room for the settings' clone, which has grown between builds (0x70 bytes,
+   // then 0x90).
+   let mut cdn = [0u64; 0x40];
    let hash = RustString {
       cap: 0,
       ptr: hash.as_ptr(),
@@ -408,7 +422,14 @@ fn image_content(
    // SAFETY: Phoenix's own calls, as the channel mention's server icon makes
    // them; `cdn` is moved into the second, and `hash` has no capacity to free.
    unsafe {
-      call(found.clone_cdn, settings, 0, 0, 0.0, cdn.as_mut_ptr());
+      call(
+         found.clone_cdn,
+         settings,
+         0,
+         0,
+         0.0,
+         cdn.as_mut_ptr().cast(),
+      );
       call(
          found.server_icon,
          cdn.as_ptr() as usize,
@@ -473,17 +494,16 @@ fn on_join(ctx: &mut Context) {
    let Some(found) = FOUND.get() else {
       return;
    };
+   if DOT_PUSHED.take() {
+      return;
+   }
    let sp = ctx.sp();
-   let mention = ctx.x[28] as usize;
+   let mention = ctx.x.get(found.mention).copied().unwrap_or_default() as usize;
    if mention == 0 {
       return;
    }
-   // SAFETY: the caller's frame, live at this instruction.
-   if unsafe { ((sp + found.dot_drawn) as *const u32).read() } == 1 {
-      return;
-   }
-   // SAFETY: the mention in `x28`, live in the caller: its kind at 0x10, then a
-   // user's id at 0x18 or a role's at 0x20.
+   // SAFETY: the mention in its register, live in the caller: its kind at 0x10,
+   // then a user's id at 0x18 or a role's at 0x20.
    let [kind, user, role] = unsafe { [2, 3, 4].map(|i| (mention as *const u64).add(i).read()) };
    let (content, id, radius) = match kind {
       ROLE_MENTION if icon(role).is_some() => (icon_content(found, sp, role), ICON_ID, 0.0),

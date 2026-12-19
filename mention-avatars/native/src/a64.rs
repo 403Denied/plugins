@@ -29,15 +29,6 @@ pub fn add_imm(word: u32) -> Option<(u32, u32, u64)> {
    ))
 }
 
-/// `ldr wT, [xN, #off]` (32-bit, unsigned offset): `(T, N, off)`.
-pub fn ldr_w(word: u32) -> Option<(u32, u32, u32)> {
-   (word & 0xFFC0_0000 == 0xB940_0000).then_some((
-      word & 31,
-      (word >> 5) & 31,
-      ((word >> 10) & 0xFFF) * 4,
-   ))
-}
-
 /// `mov xD, xM` (`orr xD, xzr, xM`): `(D, M)`.
 pub fn mov_x(word: u32) -> Option<(u32, u32)> {
    (word & 0xFFE0_FFE0 == 0xAA00_03E0).then_some((word & 31, (word >> 16) & 31))

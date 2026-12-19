@@ -9,7 +9,6 @@ use crate::{
       branch,
       callee,
       is_sub_sp,
-      ldr_w,
       ldr_x,
       mov_x,
       x17_free,
@@ -30,11 +29,14 @@ pub struct Found {
    pub join:            usize,
    /// Where the mention's text element is in its frame at `join`.
    pub element:         usize,
-   /// Where the mention's frame says whether the dot was drawn (`1`).
-   pub dot_drawn:       usize,
-   /// Where the mention's frame keeps the context whose CDN settings are at
-   /// `0x40`.
+   /// The register that holds the mention, whose kind is at `0x10`, in `push`'s
+   /// caller and at `join`.
+   pub mention:         usize,
+   /// Where the mention's frame keeps the context, which holds the CDN
+   /// settings.
    pub context_slot:    usize,
+   /// Where the context keeps its CDN settings.
+   pub cdn_settings:    usize,
    /// Clones the CDN settings.
    pub clone_cdn:       usize,
    /// A channel mention's server icon image.
@@ -49,8 +51,8 @@ pub struct Found {
 
 /// `fmul s0, s8, s0`.
 const FMUL_S0_S8_S0: u32 = 0x1E20_0900;
-/// `cmp w8, #1`.
-const CMP_W8_1: u32 = 0x7100_051F;
+/// `ldr x8, [x8]`.
+const LDR_X8_X8: u32 = 0xF940_0108;
 /// `mov w5, #0`.
 const MOV_W5_0: u32 = 0x5280_0005;
 /// `mov w9, #0x98`, the size of an inline box.
@@ -75,20 +77,15 @@ pub fn locate(image: &Code<'_>) -> Result<Found, String> {
       .ok_or("no push after the dot")?;
    let push = callee(text, dot_call).ok_or("no push")?;
 
-   // The join: two past the push, where a `b.ne` after `ldr w8, [sp, #drawn];
-   // cmp w8, #1` lands.
+   // The join: two past the push, where the code that skips the dot lands.
    let join = dot_call + 2;
-   let skips = (start..end)
-      .filter(|&at| conditional(text[at]).is_some_and(|off| at as i64 + off == join as i64))
-      .filter_map(|at| {
-         (text[at - 1] == CMP_W8_1)
-            .then(|| ldr_w(text[at - 2]))
-            .flatten()
-      })
-      .filter(|&(t, n, _)| t == 8 && n == SP)
-      .map(|(_, _, off)| off as usize)
-      .collect::<Vec<_>>();
-   let dot_drawn = only(skips, "the dot's skip")?;
+   if !(start..end)
+      .any(|at| conditional(text[at]).is_some_and(|off| at as i64 + off == join as i64))
+   {
+      return Err("nothing skips the dot".to_owned());
+   }
+
+   let mention = mention_register(text, start, end)?;
 
    // At the join, a copy of the element (0xa8 bytes) from `sp + element`.
    let copy = callee(text, join).ok_or("no copy at the join")?;
@@ -108,24 +105,38 @@ pub fn locate(image: &Code<'_>) -> Result<Found, String> {
       .find_map(|to| context_thunk(text, to))
       .ok_or("no pill call")?;
 
-   // In the pill: the server icon's URL thunk (`mov w5, #0; b url`), then the
-   // CDN clone (`x0` at `0x40` in the context), then the icon (`x1` the server
-   // id).
+   // In the pill: the server icon's URL builder, called with `w5 = 0` (through
+   // a thunk, `mov w5, #0; b url`, in some builds), then the CDN clone (`x0`
+   // the settings, in the context), then the icon (`x1` the server id).
    let (pill_start, pill_end) = image.function_of(pill).ok_or("no pill function")?;
    let url_calls = (pill_start..pill_end)
-      .filter(|&at| {
-         branch(text, at).is_some_and(|(link, to)| link && text.get(to) == Some(&MOV_W5_0))
+      .filter_map(|at| {
+         let (link, to) = branch(text, at)?;
+         if !link {
+            return None;
+         }
+         if text.get(to) == Some(&MOV_W5_0) {
+            branch(text, to + 1).map(|(_, url)| (at, url))
+         } else {
+            (text[at - 1] == MOV_W5_0).then_some((at, to))
+         }
       })
       .collect::<Vec<_>>();
-   let url_call = only(url_calls, "the server icon URL call")?;
-   let server_icon_url = callee(text, url_call)
-      .and_then(|thunk| branch(text, thunk + 1))
-      .map(|(_, to)| to)
-      .ok_or("no URL builder")?;
-   let clone_call = (url_call + 1..(url_call + 20).min(pill_end))
-      .find(|&at| {
-         branch(text, at).is_some_and(|(link, _)| link)
-            && add_imm(text[at - 1]).is_some_and(|(d, _, imm)| d == 0 && imm == 0x40)
+   let (url_call, server_icon_url) = match url_calls[..] {
+      [one] => one,
+      [] => return Err("the server icon URL call: not found".to_owned()),
+      _ => {
+         return Err(format!(
+            "the server icon URL call: found {} times",
+            url_calls.len()
+         ));
+      },
+   };
+   let (clone_call, cdn_settings) = (url_call + 1..(url_call + 20).min(pill_end))
+      .find_map(|at| {
+         let (d, n, imm) = add_imm(text[at - 1])?;
+         (branch(text, at).is_some_and(|(link, _)| link) && d == 0 && n != SP && imm < 0x100)
+            .then_some((at, imm as usize))
       })
       .ok_or("no CDN clone")?;
    let icon_call = (clone_call + 1..(clone_call + 20).min(pill_end))
@@ -181,8 +192,9 @@ pub fn locate(image: &Code<'_>) -> Result<Found, String> {
       dot_return: at(dot_call + 1),
       join: at(join),
       element,
-      dot_drawn,
+      mention,
       context_slot,
+      cdn_settings,
       clone_cdn: at(callee(text, clone_call).unwrap_or_default()),
       server_icon: at(callee(text, icon_call).unwrap_or_default()),
       server_icon_url: at(server_icon_url),
@@ -196,6 +208,36 @@ fn only(found: Vec<usize>, what: &str) -> Result<usize, String> {
       [one] => Ok(one),
       [] => Err(format!("{what}: not found")),
       _ => Err(format!("{what}: found {} times", found.len())),
+   }
+}
+
+/// The register the mention's builder keeps the mention in: the base most
+/// reads of a kind (`ldr x8, [xM, #0x10]`, or `add x8, xM, #0x10; ldr x8,
+/// [x8]`, then `cmp x8, #k`) use, the mention's kind being read most often.
+fn mention_register(text: &[u32], start: usize, end: usize) -> Result<usize, String> {
+   let is_cmp_x8 = |word: u32| word & 0xFFC0_03FF == 0xF100_011F;
+   let mut reads = [0usize; 32];
+   for i in start..end.saturating_sub(2) {
+      let kind = match (ldr_x(text[i]), add_imm(text[i])) {
+         (Some((8, base, 0x10)), _) => Some((base, i + 1)),
+         (_, Some((8, base, 0x10))) if text[i + 1] == LDR_X8_X8 => Some((base, i + 2)),
+         _ => None,
+      };
+      if let Some((base, next)) = kind
+         && base != SP
+         && is_cmp_x8(text[next])
+      {
+         reads[base as usize] += 1;
+      }
+   }
+   let most = reads.iter().copied().max().unwrap_or_default();
+   match (0..32)
+      .filter(|&r| most > 0 && reads[r] == most)
+      .collect::<Vec<_>>()[..]
+   {
+      [one] => Ok(one),
+      [] => Err("the mention's register: not found".to_owned()),
+      _ => Err("the mention's register: two registers are read as often".to_owned()),
    }
 }
 
