@@ -239,25 +239,18 @@ fn start() -> Result<String, String> {
       let at = |addr: usize| format!("{:#x}", code.offset(addr));
       let mut done = Vec::new();
       let found = code
-         .found("member_list", member_list::locate)
+         .found("member_headers", member_list::locate)
          .and_then(|found| {
             member_list::install(&found);
-            hook(1, found.site, member_list::on_color)?;
-            Ok(format!("member list role headers ({})", at(found.site)))
-         });
-      place(&mut done, "member list role headers", found);
-      let found = code
-         .found("member_list_plain", member_list::locate_plain)
-         .and_then(|found| {
-            member_list::install_plain(&found);
-            hook(6, found.id_site, member_list::on_plain_id)?;
-            hook(7, found.color_site, member_list::on_plain_color)?;
+            hook(1, found.builder, member_list::on_header)?;
+            hook(6, found.color_site, member_list::on_label_color)?;
             Ok(format!(
-               "member list plain role headers ({})",
+               "member list role headers ({}, {})",
+               at(found.builder),
                at(found.color_site)
             ))
          });
-      place(&mut done, "member list plain role headers", found);
+      place(&mut done, "member list role headers", found);
       let found = code.found("voice", voice::locate).and_then(|found| {
          voice::install(&found);
          hook(5, found.paint, voice::on_paint)?;

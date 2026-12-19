@@ -46,14 +46,17 @@ const REACH: usize = 32;
 const BUILDER_REACH: usize = 160;
 /// How far into the builder it names the name's paint closure.
 const CLOSURE_REACH: usize = 96;
+/// How far after loading the color a method passes it on.
+const PASS_REACH: usize = 16;
 /// Which of the closure's vtable entries may paint it.
 const PAINT_ENTRIES: std::ops::Range<usize> = 3..6;
 
 /// The name keeps the spilled color in a closure (its paint), which applies it
 /// only while the user speaks. From the spill: the row reloads the color and
 /// calls the name's builder; the builder names the closure's vtable; one of its
-/// methods loads the color from the closure onto its stack and passes that
-/// slot's address, with the flag, to the call returned here.
+/// methods loads the color from the closure onto its stack, or passes it to a
+/// function that does, and passes that slot's address, with the flag, to the
+/// call returned here.
 fn paint_site(image: &Code<'_>, site: usize) -> Result<usize, String> {
    let text = &image.text[..];
    let (_, _, spill) = a64::str_w(text[site]).ok_or("no spill")?;
@@ -88,6 +91,7 @@ fn paint_site(image: &Code<'_>, site: usize) -> Result<usize, String> {
             continue;
          };
          sites.extend(passes_loaded_color(text, start, end));
+         sites.extend(passes_passed_color(image, start, end));
       }
    }
    sites.sort_unstable();
@@ -126,6 +130,46 @@ fn passes_loaded_color(text: &[u32], start: usize, end: usize) -> Vec<usize> {
             && a64::is_call(text[j + 2])
          {
             found.push(j + 2);
+         }
+      }
+   }
+   found
+}
+
+/// Calls given `x2 = sp + S` and `w1` a flag in a function that a call in
+/// `start..end` passes a color loaded from memory (`ldr wC, [xN, #o]`) to, the
+/// function spilling it to `S` at once (`str wC, [sp, #S]`).
+fn passes_passed_color(image: &Code<'_>, start: usize, end: usize) -> Vec<usize> {
+   let text = &image.text[..];
+   let mut found = Vec::new();
+   for i in start..end {
+      let Some((color, base, _)) = a64::ldr_w(text[i]) else {
+         continue;
+      };
+      if base == a64::SP {
+         continue;
+      }
+      for call in (i + 1..(i + PASS_REACH).min(end)).filter(|&j| a64::is_call(text[j])) {
+         let Some(callee) = a64::callee(text, call) else {
+            continue;
+         };
+         let Some((_, callee_end)) = image.function_of(callee) else {
+            continue;
+         };
+         let Some(slot) = (callee..(callee + 24).min(callee_end)).find_map(|j| {
+            a64::str_w(text[j])
+               .filter(|&(stored, base, _)| stored == color && base == a64::SP)
+               .map(|(.., slot)| slot)
+         }) else {
+            continue;
+         };
+         for j in callee..callee_end.saturating_sub(2) {
+            if matches!(a64::add_imm(text[j]), Some((2, a64::SP, imm)) if imm == u64::from(slot))
+               && matches!(a64::mov_x(text[j + 1]), Some((1, _)))
+               && a64::is_call(text[j + 2])
+            {
+               found.push(j + 2);
+            }
          }
       }
    }

@@ -160,11 +160,11 @@ pub fn set_guild(guild: u64) -> bool {
    GUILD.swap(guild, Ordering::Relaxed) != guild
 }
 
-/// Where the mention's colors are in the element: each an `Option<Hsla>`, a
-/// `u32` tag (1 for `Some`) and then hue, saturation, lightness and alpha as
-/// `f32`s, hue in turns.
-const TEXT: usize = 0x58;
-const BACKGROUND: usize = 0x6C;
+/// Where the mention's colors are in the element, after its font weight: each
+/// an `Option<Hsla>`, a `u32` tag (1 for `Some`) and then hue, saturation,
+/// lightness and alpha as `f32`s, hue in turns.
+const TEXT: usize = 0x08;
+const BACKGROUND: usize = 0x1C;
 /// The element's boxed style, which holds the pill's hover look as a tag and
 /// two colors: role mentions use tag 0 with a solid color [`PILL_COLOR`] after
 /// it, user mentions tag 1 with white text on the app's blurple.

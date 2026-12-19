@@ -6,11 +6,12 @@
 //! `paint_glyph(window, font, glyph, &color)` with the run's color:
 //!
 //! ```text
-//! ldp  x8, x9, [sp, #0x30]    ; the run's color
-//! str  x9, [sp, #0x270]       ; <- hooked: the glyph's color becomes its point on the gradient
-//! str  x8, [sp, #0x278]
-//! add  x3, sp, #0x270         ; &color
-//! mov  x0, x24
+//! ldp  x8, x9, [sp, #0x28]    ; the run's color
+//! str  x9, [sp, #0x260]       ; <- hooked: the glyph's color becomes its point on the gradient
+//! str  x8, [sp, #0x268]
+//! add  x3, sp, #0x260         ; &color
+//! mov  x0, x23
+//! mov  v1.16b, v14.16b        ; in newer builds
 //! bl   paint_glyph
 //! ```
 //!
@@ -120,30 +121,49 @@ fn movz_w(word: u32) -> Option<(u32, u32)> {
    (word & 0xFFE0_0000 == 0x5280_0000).then_some((word & 31, (word >> 5) & 0xFFFF))
 }
 
-/// Whether `text[at]` is the `bl paint_glyph` of the sequence above.
-fn glyph_call(text: &[u32], at: usize) -> bool {
-   if at < 7 || !matches!(a64::branch(text, at), Some((true, _))) {
-      return false;
+/// `mov vD.16b, vN.16b`.
+fn mov_v(word: u32) -> bool {
+   word & 0xFFE0_FC00 == 0x4EA0_1C00 && (word >> 16) & 31 == (word >> 5) & 31
+}
+
+/// If `text[at]` is the `bl paint_glyph` of the sequence above, where its
+/// color's first store is.
+fn glyph_call(text: &[u32], at: usize) -> Option<usize> {
+   if !matches!(a64::branch(text, at), Some((true, _))) {
+      return None;
    }
-   let Some((0, _)) = a64::mov_x(text[at - 1]) else {
-      return false;
+   let mov = at.checked_sub(1)?;
+   let mov = if mov_v(text[mov]) {
+      mov.checked_sub(1)?
+   } else {
+      mov
    };
-   let Some((3, a64::SP, color)) = a64::add_imm(text[at - 2]) else {
-      return false;
+   let site = mov.checked_sub(3)?;
+   let Some((0, _)) = a64::mov_x(text[mov]) else {
+      return None;
+   };
+   let Some((3, a64::SP, color)) = a64::add_imm(text[mov - 1]) else {
+      return None;
    };
    let color = color as u32;
-   matches!(str_x(text[at - 3]), Some((_, a64::SP, off)) if off == color + 8)
-      && matches!(str_x(text[at - 4]), Some((_, a64::SP, off)) if off == color)
-      && matches!(a64::ldp_x(text[at - 5]), Some((_, _, a64::SP, _)))
+   (site >= 3
+      && matches!(str_x(text[mov - 2]), Some((_, a64::SP, off)) if off == color + 8)
+      && matches!(str_x(text[site]), Some((_, a64::SP, off)) if off == color)
+      && matches!(a64::ldp_x(text[site - 1]), Some((_, _, a64::SP, _)))
       // The emoji's call, which jumps past this one.
-      && matches!(a64::branch(text, at - 6), Some((false, past)) if past == at + 1)
-      && matches!(a64::branch(text, at - 7), Some((true, _)))
+      && matches!(a64::branch(text, site - 2), Some((false, past)) if past == at + 1)
+      && matches!(a64::branch(text, site - 3), Some((true, _))))
+   .then_some(site)
 }
+
+/// How far into `paint_line` it reads its arguments: newer builds read the
+/// runs after the line's metrics.
+const HEAD: usize = 128;
 
 /// Whether `paint_line`, `text[start..end]`, reads its arguments and runs as
 /// this expects.
 fn reads_as_expected(text: &[u32], start: usize, end: usize) -> bool {
-   let head = &text[start..(start + 48).min(end)];
+   let head = &text[start..(start + HEAD).min(end)];
    let Some(args) = head.iter().find_map(|&word| {
       a64::mov_x(word)
          .filter(|&(_, from)| from == 1)
@@ -169,8 +189,10 @@ fn reads_as_expected(text: &[u32], start: usize, end: usize) -> bool {
 
 pub fn locate(image: &Code<'_>) -> Result<Found, String> {
    let text = &image.text[..];
-   let calls: Vec<usize> = (0..text.len()).filter(|&at| glyph_call(text, at)).collect();
-   let [call] = calls[..] else {
+   let calls: Vec<(usize, usize)> = (0..text.len())
+      .filter_map(|at| glyph_call(text, at).map(|site| (at, site)))
+      .collect();
+   let [(call, site)] = calls[..] else {
       return Err(format!("found {} calls to paint a glyph", calls.len()));
    };
    let (start, end) = image
@@ -179,7 +201,6 @@ pub fn locate(image: &Code<'_>) -> Result<Found, String> {
    if !reads_as_expected(text, start, end) {
       return Err("the line's painter doesn't read its runs as expected".to_owned());
    }
-   let site = call - 4;
    if !a64::x17_free(text, site) {
       return Err("x17 is live at the glyph's color".to_owned());
    }

@@ -33,10 +33,10 @@ fn on_discord(check: impl FnOnce(&Code<'_>)) {
    check(&Code::new(&index, file.image()).expect("Discord's code"));
 }
 
-/// The build these were written against (Phoenix 2498, Sunbird 0.8.1), when
+/// The build these were written against (Discord 2.0.101321), when
 /// `DISCORD_BUILD` says so: its addresses and registers are checked too.
 fn known_build() -> bool {
-   std::env::var("DISCORD_BUILD").is_ok_and(|build| build == "2498")
+   std::env::var("DISCORD_BUILD").is_ok_and(|build| build == "101321")
 }
 
 #[test]
@@ -45,17 +45,18 @@ fn locates_the_member_list_role_headers() {
    on_discord(|image| {
       let found = member_list::locate(image).expect("found once");
       eprintln!(
-         "member list: row in x{}, color spilled at {:#x} from w{}, group id at {:#x}",
-         found.row_reg,
-         found.site,
-         found.color_reg,
+         "member list: builder at {:#x} given row + {:#x}, group id at {:#x}, color passed at \
+          {:#x}",
+         found.builder,
+         found.arg,
          found.id_ptr - 8,
+         found.color_site,
       );
       if known_build() {
-         assert_eq!(found.row_reg, 26);
-         assert_eq!(found.site, 0x1_03C7_3D30);
-         assert_eq!(found.color_reg, 20);
-         assert_eq!((found.id_ptr, found.id_len), (0x58, 0x60));
+         assert_eq!(found.builder, 0x1_044C_82BC);
+         assert_eq!(found.arg, 0x40);
+         assert_eq!(found.id_ptr, 0x58);
+         assert_eq!(found.color_site, 0x1_044C_8678);
       }
    });
 }
@@ -71,10 +72,10 @@ fn locates_the_voice_user_names() {
          found.site, found.color_reg, found.guild, found.user, found.paint,
       );
       if known_build() {
-         assert_eq!(found.site, 0x1_0345_E3F8);
-         assert_eq!(found.paint, 0x1_0343_21DC);
+         assert_eq!(found.site, 0x1_02AD_B900);
+         assert_eq!(found.paint, 0x1_02A9_3EA8);
          assert_eq!(found.color_reg, 8);
-         assert_eq!((found.guild, found.user), (0x18, 0x58));
+         assert_eq!((found.guild, found.user), (0x28, 0x68));
       }
    });
 }
@@ -91,30 +92,41 @@ fn locates_reactor_and_voter_names() {
    on_discord(|image| {
       let found = reloaded(text_builder::locate(image).expect("the builder"));
       eprintln!(
-         "text builder: color at {:#x} from w{}, reactors {:x?}, voters {:x?}",
+         "text builder: color at {:#x} from w{} (inner {:x?}), reactors {:x?}, voters {:x?}",
          found.site,
          found.color_reg,
+         found
+            .inner
+            .as_ref()
+            .map(|inner| (inner.ret, inner.saves[&29], inner.saves[&30])),
          found.reactors.as_ref().map(|c| (c.ret, c.source)),
          found.voters.as_ref().map(|c| (c.ret, c.source)),
       );
       if known_build() {
-         assert_eq!(found.site, 0x1_0419_CBB8);
-         assert_eq!(found.color_reg, 19);
+         assert_eq!(found.site, 0x1_060E_5F84);
+         assert_eq!(found.color_reg, 21);
          assert_eq!(
             (found.saves[&29], found.saves[&30], found.saves[&22]),
             (0xB0, 0xB8, 0x90)
          );
+         let inner = found
+            .inner
+            .expect("the color picked in a function the builder calls");
+         assert_eq!(
+            (inner.ret, inner.saves[&29], inner.saves[&30]),
+            (0x1_0411_9EC8, 0xE0, 0xE8)
+         );
          let reactors = found.reactors.expect("reactors");
-         assert_eq!(reactors.ret, 0x1_0223_74F0);
-         assert_eq!(reactors.source, text_builder::Source::Frame(0xA0));
+         assert_eq!(reactors.ret, 0x1_01B1_A750);
+         assert_eq!(reactors.source, text_builder::Source::Frame(0xA8));
          let voters = found.voters.expect("voters");
-         assert_eq!(voters.ret, 0x1_03FA_C418);
+         assert_eq!(voters.ret, 0x1_0396_B3D8);
          assert_eq!(voters.source, text_builder::Source::Reg(22, 0x10));
       }
    });
 }
 
-/// A group header row as the renderer gets it: tag 0, and the id `String` at
+/// A group header row as the host gets it: tag 0, and the id `String` at
 /// 0x50.
 #[repr(C)]
 struct Row {
@@ -142,21 +154,24 @@ fn context() -> stub::Context {
 
 #[test]
 fn colors_a_role_header_and_nothing_else() {
+   let _serial = colors::SERIAL
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner);
    member_list::install(&member_list::Found {
-      row_reg:   26,
-      site:      0,
-      color_reg: 20,
-      id_ptr:    0x58,
-      id_len:    0x60,
+      builder:    0,
+      arg:        0x40,
+      id_ptr:     0x58,
+      color_site: 0,
    });
    colors::set_roles("1234567890123456789:e91e63");
    let theme = 0x9499_9EFF;
    let run = |row: &Row| {
       let mut ctx = context();
-      ctx.x[26] = ptr::from_ref(row) as u64;
-      ctx.x[20] = theme;
-      member_list::on_color(&mut ctx);
-      ctx.x[20]
+      ctx.x[2] = ptr::from_ref(row) as u64 + 0x40;
+      member_list::on_header(&mut ctx);
+      ctx.x[1] = theme;
+      member_list::on_label_color(&mut ctx);
+      ctx.x[1]
    };
    assert_eq!(run(&header("1234567890123456789")), 0xE91E_63FF);
    assert_eq!(run(&header("online")), theme);
@@ -164,6 +179,11 @@ fn colors_a_role_header_and_nothing_else() {
    let mut member = header("1234567890123456789");
    member.tag = 1;
    assert_eq!(run(&member), theme);
+   // Without a header noted first, nothing changes.
+   let mut ctx = context();
+   ctx.x[1] = theme;
+   member_list::on_label_color(&mut ctx);
+   assert_eq!(ctx.x[1], theme);
 }
 
 /// Where `capture` puts the registers it gets.
@@ -286,10 +306,13 @@ fn colors_voice_users_in_servers_once_known() {
    assert_eq!(colors::take_wanted(), "");
 }
 
+/// The builder picks the color in a function it calls, whose frame is below the
+/// builder's.
 #[test]
 fn colors_reactors_and_voters_by_caller() {
    use text_builder::{
       Caller,
+      Inner,
       Source,
    };
    let _serial = colors::SERIAL
@@ -300,6 +323,10 @@ fn colors_reactors_and_voters_by_caller() {
       site:      0,
       color_reg: 19,
       saves:     [(29, 0xB0), (30, 0xB8), (22, 0x90)].into_iter().collect(),
+      inner:     Some(Inner {
+         ret:   0x4000,
+         saves: [(29, 0xE0), (30, 0xE8)].into_iter().collect(),
+      }),
       reactors:  Err(String::new()),
       voters:    Err(String::new()),
    };
@@ -317,15 +344,18 @@ fn colors_reactors_and_voters_by_caller() {
    #[repr(C, align(16))]
    struct Frame([u8; 0x1000]);
    let theme = 0xF2F3_F5FF;
-   // The builder's frame past the stub's, the reactor caller's frame above it,
-   // and a voter.
+   // The color function's frame past the stub's, the builder's above it, the
+   // reactor caller's above that, and a voter.
    let run = |lr: usize, user: u64| {
       let mut frame = Frame([0; 0x1000]);
       let voter = [0u64, 0, user];
       let base = frame.0.as_mut_ptr();
       // SAFETY: inside `frame`.
       unsafe {
-         let sp = base.add(0x390);
+         let here = base.add(0x390);
+         let sp = here.add(0x100);
+         *here.add(0xE0).cast::<usize>() = sp.add(0xB0) as usize;
+         *here.add(0xE8).cast::<usize>() = 0x4000;
          let caller_fp = sp.add(0x400);
          *caller_fp.sub(0xA0).cast::<u64>() = user;
          *sp.add(0xB0).cast::<usize>() = caller_fp as usize;
@@ -362,8 +392,8 @@ fn locates_the_mention_handler() {
          found.handler, found.pill, found.node
       );
       if known_build() {
-         assert_eq!(found.handler, 0x1_03EF_30E0);
-         assert_eq!((found.pill, found.node), (0x1_0407_B440, 28));
+         assert_eq!(found.handler, 0x1_0469_05DC);
+         assert_eq!((found.pill, found.node), (0x1_0468_BAD8, 19));
       }
    });
 }
@@ -376,13 +406,13 @@ fn colors_mentions_in_the_open_server() {
    colors::take_wanted();
    // The theme's mention: text hsl(229, 97%, 77%) and its pill at alpha 0.24.
    let theme = |element: &mut [u8; 0xA8]| {
-      element[0x58..0x5C].copy_from_slice(&1u32.to_le_bytes());
+      element[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
       for (i, v) in [0.637f32, 0.966, 0.770, 1.0].iter().enumerate() {
-         element[0x5C + i * 4..0x60 + i * 4].copy_from_slice(&v.to_le_bytes());
+         element[0x0C + i * 4..0x10 + i * 4].copy_from_slice(&v.to_le_bytes());
       }
-      element[0x6C..0x70].copy_from_slice(&1u32.to_le_bytes());
+      element[0x1C..0x20].copy_from_slice(&1u32.to_le_bytes());
       for (i, v) in [0.653f32, 0.856, 0.647, 0.239].iter().enumerate() {
-         element[0x70 + i * 4..0x74 + i * 4].copy_from_slice(&v.to_le_bytes());
+         element[0x20 + i * 4..0x24 + i * 4].copy_from_slice(&v.to_le_bytes());
       }
    };
    // The element's boxed style, its pill the app's blurple (tag 1, two colors).
@@ -406,8 +436,8 @@ fn colors_mentions_in_the_open_server() {
       let p = |at: usize| f32::from_le_bytes(style.0[at..at + 4].try_into().unwrap());
       let tag = u32::from_le_bytes(style.0[0x20..0x24].try_into().unwrap());
       (
-         [f(0x5C), f(0x60), f(0x64), f(0x68)],
-         [f(0x70), f(0x74), f(0x78), f(0x7C)],
+         [f(0x0C), f(0x10), f(0x14), f(0x18)],
+         [f(0x20), f(0x24), f(0x28), f(0x2C)],
          (tag, [p(0x34), p(0x38), p(0x3C), p(0x40)]),
       )
    };
@@ -492,54 +522,6 @@ fn paints_marked_voice_names_when_not_speaking() {
 
 #[test]
 #[ignore = "needs a Discord executable in DISCORD_EXE"]
-fn locates_the_plain_role_headers() {
-   on_discord(|image| {
-      let found = member_list::locate_plain(image).expect("found once");
-      eprintln!(
-         "plain headers: id spilled at {:#x} from x{}/x{}, color passed at {:#x}",
-         found.id_site, found.id_ptr, found.id_len, found.color_site
-      );
-      if known_build() {
-         assert_eq!(found.id_site, 0x1_03C5_B2D0);
-         assert_eq!((found.id_ptr, found.id_len), (22, 24));
-         assert_eq!(found.color_site, 0x1_03C5_B770);
-      }
-   });
-}
-
-#[test]
-fn colors_plain_role_headers() {
-   let _serial = colors::SERIAL
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
-   member_list::install_plain(&member_list::Plain {
-      id_site:    0,
-      id_ptr:     22,
-      id_len:     24,
-      color_site: 0,
-   });
-   colors::set_roles("424242:3498db");
-   let run = |id: &[u8], theme: u64| {
-      let mut ctx = context();
-      ctx.x[22] = id.as_ptr() as u64;
-      ctx.x[24] = id.len() as u64;
-      member_list::on_plain_id(&mut ctx);
-      ctx.x[1] = theme;
-      member_list::on_plain_color(&mut ctx);
-      ctx.x[1]
-   };
-   assert_eq!(run(b"424242", 0xDBDE_E1CC), 0x3498_DBCC);
-   assert_eq!(run(b"online", 0xDBDE_E1CC), 0xDBDE_E1CC);
-   assert_eq!(run(b"777", 0xDBDE_E1CC), 0xDBDE_E1CC);
-   // Without a header noted first, nothing changes.
-   let mut ctx = context();
-   ctx.x[1] = 0xDBDE_E1CC;
-   member_list::on_plain_color(&mut ctx);
-   assert_eq!(ctx.x[1], 0xDBDE_E1CC);
-}
-
-#[test]
-#[ignore = "needs a Discord executable in DISCORD_EXE"]
 fn locates_the_line_painter() {
    on_discord(|image| {
       let found = gradient::locate(image).expect("found once");
@@ -550,7 +532,7 @@ fn locates_the_line_painter() {
       if known_build() {
          assert_eq!(
             (found.line, found.glyph, found.low, found.high),
-            (0x1_06AD_73A8, 0x1_06AD_7D10, 9, 8)
+            (0x1_06A4_54C0, 0x1_06A4_5EE8, 9, 8)
          );
       }
    });

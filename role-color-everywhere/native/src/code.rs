@@ -86,6 +86,16 @@ impl<'a> Code<'a> {
       self.image.pointers_to(target)
    }
 
+   /// The calls and tail jumps to instruction `at`, by index.
+   pub fn call_sites(&self, at: usize) -> Vec<usize> {
+      self
+         .ix
+         .call_sites(self.addr(at))
+         .into_iter()
+         .filter_map(|site| self.index_of(site))
+         .collect()
+   }
+
    /// Where `needle` is in Discord's constants.
    pub fn find_bytes(&self, needle: &[u8]) -> Vec<usize> {
       self.ix.text(needle)
